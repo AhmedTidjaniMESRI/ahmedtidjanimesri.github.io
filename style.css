@@ -781,8 +781,8 @@ section {
 }
 
 @keyframes starPulseRing {
-  0% { transform: scale(0.85); opacity: 0.85; box-shadow: 0 0 0 rgba(0, 229, 255, 0.4); }
-  60% { transform: scale(2.2); opacity: 0; box-shadow: 0 0 20px var(--star-color, #00e5ff); }
+  0% { transform: scale(0.85); opacity: 0.85; }
+  60% { transform: scale(2.2); opacity: 0; }
   100% { transform: scale(2.2); opacity: 0; }
 }
 
@@ -1171,6 +1171,18 @@ section {
   width: 240px;
   height: 240px;
   margin: 0 auto;
+  isolation: isolate;
+}
+
+/* Halo lumineux statique derrière la photo : même effet qu'un flou, sans rien recalculer à chaque image */
+.avatar-halo-wrapper::before {
+  content: "";
+  position: absolute;
+  inset: -46px;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, rgba(56, 189, 248, 0.2), rgba(56, 189, 248, 0.07) 58%, rgba(56, 189, 248, 0) 100%);
+  z-index: -1;
+  pointer-events: none;
 }
 
 .hero-pitch { margin-top: 1.25rem; color: #cbd5e1; line-height: 1.6; max-width: 60ch; }
@@ -1193,8 +1205,9 @@ section {
   inset: -6px;
   border-radius: 50%;
   background: conic-gradient(from 0deg, var(--primary), var(--secondary), var(--accent-gold), var(--primary));
-  opacity: 0.7;
-  filter: blur(8px);
+  opacity: 0.9;
+  /* Plus de filter: blur() sur un élément qui tourne : la lueur est une ombre statique */
+  box-shadow: 0 0 26px 4px rgba(56, 189, 248, 0.32), 0 0 54px 10px rgba(245, 158, 11, 0.14);
   animation: rotateClockwise 15s linear infinite reverse;
 }
 
@@ -1213,6 +1226,19 @@ section {
   background: var(--bg-surface);
   box-shadow: 0 15px 40px rgba(0, 0, 0, 0.6);
   z-index: 2;
+}
+
+/* Éclairage réaliste par-dessus la photo : lumière douce venant du haut à gauche,
+   bords légèrement assombris, fine arête claire. Statique, donc sans coût. */
+.avatar-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 32% 22%, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0) 45%),
+    radial-gradient(circle at 50% 50%, rgba(0, 0, 0, 0) 60%, rgba(4, 8, 16, 0.5) 100%);
 }
 
 .avatar-img {

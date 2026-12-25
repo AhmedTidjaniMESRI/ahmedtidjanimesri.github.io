@@ -66,8 +66,10 @@ function detectInitialTier() {
 
   const cores = navigator.hardwareConcurrency || 4;
   const memory = navigator.deviceMemory || 8;
+  // Téléphones et tablettes : GPU partagé et batterie limitée, on démarre en medium
+  const touchOrSmall = window.matchMedia?.('(pointer: coarse), (max-width: 768px)').matches;
   if (isSoftwareRenderer() || cores <= 2 || memory <= 2) return 'low';
-  if (cores <= 4 || memory <= 4) return 'medium';
+  if (touchOrSmall || cores <= 4 || memory <= 4) return 'medium';
   return 'high';
 }
 

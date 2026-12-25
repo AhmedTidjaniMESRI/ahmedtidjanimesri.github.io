@@ -13,6 +13,53 @@
 
 import { getQuality, isSuspended, onPerfChange, reportFrame } from './perf.js';
 
+/* Sprites pré-rendus : un halo lumineux par couleur, dessiné d'un seul drawImage.
+   Beaucoup plus léger que arc() + fill() à chaque image, et le halo reste doux. */
+function hexToRgba(hex, alpha) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
+const dotSprites = new Map();
+function getDotSprite(color) {
+  let sprite = dotSprites.get(color);
+  if (sprite) return sprite;
+  sprite = document.createElement('canvas');
+  sprite.width = 64;
+  sprite.height = 64;
+  const g = sprite.getContext('2d');
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, '#ffffff');              // cœur blanc très lumineux
+  grad.addColorStop(0.2, color);                // teinte de l'étoile
+  grad.addColorStop(0.45, hexToRgba(color, 0.3));
+  grad.addColorStop(0.8, hexToRgba(color, 0.05));
+  grad.addColorStop(1, hexToRgba(color, 0));
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  dotSprites.set(color, sprite);
+  return sprite;
+}
+
+/* Grain de pellicule : une seule petite texture de bruit, répétée dans le fond */
+let grainCanvas = null;
+function getGrainCanvas() {
+  if (grainCanvas) return grainCanvas;
+  grainCanvas = document.createElement('canvas');
+  grainCanvas.width = 128;
+  grainCanvas.height = 128;
+  const g = grainCanvas.getContext('2d');
+  const img = g.createImageData(128, 128);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const v = (Math.random() * 255) | 0;
+    img.data[i] = v;
+    img.data[i + 1] = v;
+    img.data[i + 2] = v;
+    img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  return grainCanvas;
+}
+
 let isPaused = false;
 let isRunning = true;
 let triggerRender = null;
@@ -46,10 +93,10 @@ export function initGalaxyWallpaper() {
   let stardustDrawn = 0;
   let stardustHalos = true;
   let still = false;
+  let densityFactor = 1;
 
   // Pre-rendered static layers (rebuilt on resize only, instead of every frame)
-  let bgLayer = null;
-  let vignetteLayer = null;
+  let bgLayer = null; // fond, vignette, étoiles lointaines et grain : tout est figé ici
   let nebulaLayer = null;
   let nebulaExtent = 0;
 
@@ -72,6 +119,7 @@ export function initGalaxyWallpaper() {
     bgStarsDrawn = Math.round(BG_STARS_COUNT * quality.density);
     stardustDrawn = Math.round(STARDUST_COUNT * quality.density);
     stardustHalos = quality.density >= 1;
+    densityFactor = quality.density;
     still = quality.still;
     width = window.innerWidth;
     height = window.innerHeight;
@@ -106,6 +154,7 @@ export function initGalaxyWallpaper() {
   const BG_STARS_COUNT = 280;
   const bgStars = [];
   for (let i = 0; i < BG_STARS_COUNT; i++) {
+    const color = Math.random() > 0.8 ? '#a5f3fc' : (Math.random() > 0.6 ? '#fde68a' : '#ffffff');
     bgStars.push({
       x: Math.random(),
       y: Math.random(),
@@ -114,7 +163,8 @@ export function initGalaxyWallpaper() {
       twinkleSpeed: Math.random() * 0.025 + 0.008,
       twinklePhase: Math.random() * Math.PI * 2,
       depth: Math.random() * 0.5 + 0.2,
-      color: Math.random() > 0.8 ? '#a5f3fc' : (Math.random() > 0.6 ? '#fde68a' : '#ffffff')
+      color,
+      sprite: getDotSprite(color)
     });
   }
 
@@ -182,6 +232,7 @@ export function initGalaxyWallpaper() {
       size: Math.random() * 2.2 + 0.75,
       color,
       alpha,
+      sprite: getDotSprite(color),
       twinkleSpeed: Math.random() * 0.03 + 0.01,
       twinklePhase: Math.random() * Math.PI * 2,
       radialScatter: (Math.random() - 0.5) * 38
@@ -213,19 +264,53 @@ export function initGalaxyWallpaper() {
     bctx.fillStyle = bgGrad;
     bctx.fillRect(0, 0, width, height);
 
-    // Soft vignette overlay
-    vignetteLayer = createLayer(pw, ph);
-    const vctx = vignetteLayer.getContext('2d');
-    vctx.scale(dpr, dpr);
-    const vignetteGrad = vctx.createRadialGradient(
+    // Bande laiteuse diagonale : douces nappes de lumière bleutée, dessinées une seule fois
+    bctx.globalCompositeOperation = 'lighter';
+    const bandPoints = [[0.02, 0.92], [0.22, 0.74], [0.42, 0.56], [0.62, 0.4], [0.82, 0.24], [1, 0.12]];
+    bandPoints.forEach(([fx, fy], i) => {
+      const cx = width * fx;
+      const cy = height * fy;
+      const rad = Math.max(width, height) * (0.16 + (i % 3) * 0.04);
+      const tint = i % 2 ? '96, 165, 250' : '125, 211, 252';
+      const g = bctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
+      g.addColorStop(0, `rgba(${tint}, 0.075)`);
+      g.addColorStop(0.5, `rgba(${tint}, 0.025)`);
+      g.addColorStop(1, `rgba(${tint}, 0)`);
+      bctx.fillStyle = g;
+      bctx.fillRect(0, 0, width, height);
+    });
+    bctx.globalCompositeOperation = 'source-over';
+
+    // Champ d'étoiles lointaines : figé dans le fond, donc sans coût à chaque image
+    const farStars = Math.round(900 * densityFactor);
+    for (let i = 0; i < farStars; i++) {
+      const bright = Math.random() > 0.9;
+      const r = bright ? Math.random() * 0.6 + 0.9 : Math.random() * 0.5 + 0.25;
+      const hue = Math.random();
+      bctx.fillStyle = hue > 0.86 ? '#fde68a' : (hue > 0.72 ? '#bae6fd' : '#ffffff');
+      bctx.globalAlpha = Math.random() * 0.45 + 0.15;
+      bctx.beginPath();
+      bctx.arc(Math.random() * width, Math.random() * height, r, 0, Math.PI * 2);
+      bctx.fill();
+    }
+    bctx.globalAlpha = 1;
+
+    // Grain de pellicule très discret : il casse l'aspect « aplat » des dégradés
+    bctx.globalAlpha = 0.045;
+    bctx.fillStyle = bctx.createPattern(getGrainCanvas(), 'repeat');
+    bctx.fillRect(0, 0, width, height);
+    bctx.globalAlpha = 1;
+
+    // Vignette douce, intégrée au fond (plus besoin d'une couche superposée à chaque image)
+    const vignetteGrad = bctx.createRadialGradient(
       width * 0.5, height * 0.5, Math.min(width, height) * 0.35,
       width * 0.5, height * 0.5, Math.max(width, height) * 0.8
     );
     vignetteGrad.addColorStop(0, 'rgba(7, 10, 16, 0)');
     vignetteGrad.addColorStop(0.65, 'rgba(7, 10, 16, 0.45)');
     vignetteGrad.addColorStop(1, 'rgba(5, 7, 12, 0.88)');
-    vctx.fillStyle = vignetteGrad;
-    vctx.fillRect(0, 0, width, height);
+    bctx.fillStyle = vignetteGrad;
+    bctx.fillRect(0, 0, width, height);
 
     // Nebula clouds, drawn once in unrotated galaxy space at reduced resolution.
     // Each frame only rotates/squashes this bitmap (1 drawImage instead of 44 big gradients).
@@ -400,11 +485,9 @@ export function initGalaxyWallpaper() {
       const sx = (star.x * width + mouseX * 18 * star.depth + width) % width;
       const sy = (star.y * height + mouseY * 18 * star.depth + height) % height;
 
-      ctx.fillStyle = star.color;
       ctx.globalAlpha = Math.max(0.1, Math.min(1, alpha));
-      ctx.beginPath();
-      ctx.arc(sx, sy, star.radius, 0, Math.PI * 2);
-      ctx.fill();
+      const d = star.radius * 6;
+      ctx.drawImage(star.sprite, sx - d / 2, sy - d / 2, d, d);
     }
     ctx.globalAlpha = 1;
 
@@ -448,20 +531,11 @@ export function initGalaxyWallpaper() {
       const py = Math.sin(p.angle + galaxyRotation) * actualR * 0.68;
 
       const twinkleAlpha = p.alpha * (0.7 + Math.sin(p.twinklePhase) * 0.3);
-
       ctx.globalAlpha = Math.max(0.12, Math.min(1, twinkleAlpha));
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.arc(px, py, p.size, 0, Math.PI * 2);
-      ctx.fill();
 
-      // Lightweight glow halo without expensive shadowBlur
-      if (stardustHalos && p.size > 1.8) {
-        ctx.globalAlpha = Math.max(0.04, Math.min(0.2, twinkleAlpha * 0.3));
-        ctx.beginPath();
-        ctx.arc(px, py, p.size * 2, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      // Étoile et halo en un seul drawImage ; les plus brillantes ont un halo plus large
+      const d = p.size * (stardustHalos && p.size > 1.8 ? 8 : 5.5);
+      ctx.drawImage(p.sprite, px - d / 2, py - d / 2, d, d);
     }
     ctx.globalAlpha = 1;
 
@@ -522,9 +596,6 @@ export function initGalaxyWallpaper() {
 
       ctx.restore();
     }
-
-    // 9. Soft Vignette Overlay
-    ctx.drawImage(vignetteLayer, 0, 0, width, height);
 
     reportFrame(time);
     // Niveau minimal ou mouvement réduit : une image fixe suffit
