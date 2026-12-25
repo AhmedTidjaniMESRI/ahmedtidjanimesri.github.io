@@ -12,6 +12,7 @@
  */
 
 import { getQuality, isSuspended, onPerfChange, reportFrame } from './perf.js';
+import { startShaderGalaxy, setShaderPaused } from './galaxy-gl.js';
 
 /* Sprites pré-rendus : un halo lumineux par couleur, dessiné d'un seul drawImage.
    Beaucoup plus léger que arc() + fill() à chaque image, et le halo reste doux. */
@@ -63,19 +64,34 @@ function getGrainCanvas() {
 let isPaused = false;
 let isRunning = true;
 let triggerRender = null;
+let shaderActive = false; // true quand le fond WebGL (galaxy-gl.js) a pris la main
 
 export function pauseGalaxy() {
   isPaused = true;
+  if (shaderActive) setShaderPaused(true);
 }
 
 export function resumeGalaxy() {
   if (isPaused) {
     isPaused = false;
-    if (triggerRender) triggerRender();
+    if (shaderActive) setShaderPaused(false);
+    else if (triggerRender) triggerRender();
   }
 }
 
 export function initGalaxyWallpaper() {
+  // Rendu WebGL (shaders) si le navigateur le permet, sinon le fond 2D ci-dessous
+  try {
+    shaderActive = startShaderGalaxy();
+  } catch (err) {
+    console.warn('[fond] rendu WebGL impossible, repli 2D :', err.message);
+    // La toile a pu recevoir un contexte WebGL : on la remplace pour que le 2D puisse la prendre
+    const used = document.getElementById('galaxy-canvas');
+    if (used) used.replaceWith(used.cloneNode(false));
+    shaderActive = false;
+  }
+  if (shaderActive) return;
+
   const canvas = document.getElementById('galaxy-canvas');
   if (!canvas) return;
 
