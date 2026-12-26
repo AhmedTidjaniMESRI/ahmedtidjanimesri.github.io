@@ -1,1034 +1,844 @@
 /**
- * Fond galactique en WebGL 2 (version 3).
+ * Galaxie en WebGL 2 (version 4) : rendu volumétrique, avec la photo de profil pour cœur.
  *
- * Pipeline, à chaque image :
- *  1. Galaxie : son disque (bras en spirale déformés par du bruit, poussière, régions HII,
- *     bulbe) est cuit une seule fois dans une texture haute résolution. Chaque image, le rayon
- *     de la caméra rencontre le plan du disque : la galaxie est inclinée, tourne lentement, et sa
- *     poussière absorbe la lumière des étoiles situées derrière elle.
- *  2. Scène HDR (pleine résolution) : ciel profond avec brume, étoiles lointaines (PSF de Moffat,
- *     piquants de diffraction sur les plus brillantes, scintillement, parallaxe souris),
- *     étoiles de la galaxie, bloom multi-niveaux et météores.
- *  3. Tonemapping ACES, sRGB, aberration chromatique (paliers hauts), vignettage et grain.
+ * Pour être à la fois réaliste et léger, le travail est séparé en deux :
+ *  - le ciel profond est calculé une seule fois, et la galaxie (étoiles, bras, poussière en volume)
+ *    est recalculée en continu mais au compte-gouttes : une petite tuile de temps en temps. L'écran
+ *    fond l'état précédent dans le suivant, chacun replacé dans le plan du disque : la galaxie
+ *    tourne sans à-coups pour presque rien ;
+ *  - à chaque image, on ne fait qu'assembler : lentille gravitationnelle, bulbe, étoiles, bloom,
+ *    rayons et courbe filmique.
  *
- * La qualité suit le palier de perf.js. Repli sur galaxy.js (2D) si WebGL 2 manque, si le rendu
- * est logiciel, ou si l'image sort noire.
+ * La qualité suit perf.js. Si WebGL 2 ou les textures flottantes manquent, ou si quelque chose
+ * échoue, galaxy.js reprend la main avec son fond 2D.
  */
 
 import { getQuality, isSuspended, onPerfChange, reportFrame } from './perf.js';
+import * as S from './galaxy-shaders.js';
 
 /* --------------------------------------------------------------------------
    Réglages
    -------------------------------------------------------------------------- */
-const GAL_D = 2.7; // distance de la galaxie (unités monde)
-const GAL_S = 0.85; // rayon de la galaxie (unités monde)
-const TILT = (50 * Math.PI) / 180; // inclinaison du disque (vue en ellipse)
-const TAN = Math.tan((40 * Math.PI) / 360); // demi-champ vertical de 20°
-const ROT_SPEED = 0.02; // rad/s : rotation lente de la galaxie
-const SKY_MAX = 26000; // étoiles lointaines (maximum)
-const GAL_MAX = 4500; // étoiles de la galaxie (maximum)
-const HAZE_SIZE = 512; // résolution de la brume de fond
+const DEG = Math.PI / 180;
+const INCLINATION = 56 * DEG;
+const SPIN = 0.009; // rotation de la galaxie (rad/s)
+const PERIOD = 32; // secondes entre deux états calculés
+const START_PHASE = 0.4;
 
-// Réglages par palier de perf.js. bake = résolution de la texture galactique.
+// px : nombre maximal de pixels calculés ; ratio : pixels par pixel CSS au plus ;
+// idle : intervalle (ms) quand rien d'autre que la galaxie ne bouge
 const TIERS = {
-  high: { neb: 0.6, bake: 1024, sky: 26000, gal: 4500, bloom: 5, ca: 1, bloomK: 0.45 },
-  medium: { neb: 0.5, bake: 1024, sky: 18000, gal: 3000, bloom: 4, ca: 0, bloomK: 0.45 },
-  low: { neb: 0.4, bake: 512, sky: 11000, gal: 1800, bloom: 3, ca: 0, bloomK: 0.4 },
-  minimal: { neb: 0.4, bake: 512, sky: 11000, gal: 1800, bloom: 3, ca: 0, bloomK: 0.4 }
+  high: { px: 3.7e6, ratio: 2, idle: 1000 / 30 - 3, steps: 30, samples: 2, evolve: true, noise: 128, neb: 1, nebSteps: 120, stars: 28000, near: 24, bloom: 6, rays: true },
+  medium: { px: 1.45e6, ratio: 2, idle: 1000 / 30 - 3, steps: 26, samples: 2, evolve: true, noise: 128, neb: 0.75, nebSteps: 90, stars: 18000, near: 18, bloom: 5, rays: true },
+  low: { px: 0.8e6, ratio: 1.5, idle: 1000 / 24 - 3, steps: 24, samples: 1, evolve: false, noise: 96, neb: 0.8, nebSteps: 64, stars: 6000, near: 12, bloom: 4, rays: false },
+  minimal: { px: 2.1e6, ratio: 2, idle: 1000, steps: 30, samples: 2, evolve: false, noise: 128, neb: 1, nebSteps: 110, stars: 24000, near: 18, bloom: 6, rays: true }
 };
 
-const GL_OPTS = { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false };
-
 /* --------------------------------------------------------------------------
-   Shaders (GLSL ES 3.00)
+   État
    -------------------------------------------------------------------------- */
-const FS_HEAD = `#version 300 es
-precision highp float;
-precision highp sampler2D;
-`;
-
-const VS_FULL = `#version 300 es
-layout(location = 0) in vec2 aPos;
-out vec2 vUv;
-void main() {
-  vUv = aPos * 0.5 + 0.5;
-  gl_Position = vec4(aPos, 0.0, 1.0);
-}`;
-
-// Bruit de valeur 2D, utilisé uniquement pour les cuissons (une fois au démarrage)
-const NOISE_GLSL = `
-float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-float vnoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  float a = hash21(i);
-  float b = hash21(i + vec2(1.0, 0.0));
-  float c = hash21(i + vec2(0.0, 1.0));
-  float d = hash21(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-float fbm(vec2 p) {
-  float s = 0.0;
-  float a = 0.5;
-  for (int i = 0; i < 6; i++) {
-    s += a * vnoise(p);
-    p = mat2(1.6, 1.2, -1.2, 1.6) * p + vec2(17.1, 9.3);
-    a *= 0.5;
-  }
-  return s / 0.984375;
-}
-`;
-
-// Galaxie vue de face, cuite une fois.
-// r = étoiles vieilles (chaudes, bulbe + disque), g = poussière (absorption),
-// b = jeunes étoiles bleues dans les bras, a = régions HII roses.
-const BAKE_FS = FS_HEAD + NOISE_GLSL + `
-uniform float uGain;
-in vec2 vUv;
-out vec4 o;
-void main() {
-  vec2 p = vUv * 2.0 - 1.0;
-  float r = length(p);
-  float fade = smoothstep(1.0, 0.72, r);
-  vec2 w = vec2(fbm(p * 2.2 + vec2(3.1, 7.4)), fbm(p * 2.2 + vec2(8.3, 1.9))) - 0.5;
-  vec2 pw = p + 0.2 * w;
-  float rw = length(pw) + 0.03;
-  float ph = 2.0 * (atan(pw.y + 1e-6, pw.x + 1e-6) - 3.4 * log(rw + 0.05));
-  float arms = pow(0.5 + 0.5 * cos(ph), 3.0);
-  float lane = pow(0.5 + 0.5 * cos(ph + 0.75), 3.0);
-  float bulge = exp(-r / 0.075);
-  float disc = exp(-r / 0.34);
-  float fine = fbm(p * 11.0 + 5.0);
-  float clump = fbm(p * 24.0 + 2.0);
-  float knots = fbm(p * 42.0 + 9.0);
-  float dustN = fbm(p * 15.0 - 4.0);
-  float R = disc * (0.30 + 0.70 * arms);
-  float B = 2.0 * arms * exp(-r / 0.55) * smoothstep(0.3, 0.7, fine) * (0.4 + 0.6 * clump) * (0.5 + 0.9 * knots);
-  float P = 3.2 * arms * exp(-r / 0.5) * smoothstep(0.55, 0.85, clump) * smoothstep(0.3, 0.7, fine);
-  float D = 3.0 * lane * exp(-r / 0.55) * smoothstep(0.35, 0.7, dustN) * (1.0 - bulge);
-  o = vec4(R, D, B, P) * fade * uGain;
-}`;
-
-// Brume diffuse du fond du ciel, cuite une fois
-const HAZE_FS = FS_HEAD + NOISE_GLSL + `
-in vec2 vUv;
-out vec4 o;
-void main() {
-  vec2 p = vUv * 2.0 - 1.0;
-  float n1 = fbm(p * 1.3 + vec2(2.0, 5.0));
-  float n2 = fbm(p * 2.6 + vec2(9.0, 1.0) + 1.7 * n1);
-  float cloud = smoothstep(0.45, 0.9, n2) * (0.35 + 0.65 * n1);
-  vec3 c = mix(vec3(0.18, 0.34, 0.95), vec3(0.62, 0.22, 0.70), smoothstep(0.42, 0.9, n1));
-  o = vec4(c * cloud, 1.0);
-}`;
-
-// Galaxie projetée : le rayon de la caméra rencontre le plan du disque, on lit la texture.
-// Sortie : rgb = lumière émise, a = transmittance (ce que laisse passer la poussière).
-const NEB_FS = FS_HEAD + `
-uniform sampler2D uGal;
-uniform mat3 uToGal;
-uniform vec3 uGalC;
-uniform float uGalS;
-uniform float uTan;
-uniform float uAspect;
-uniform vec2 uCam;
-uniform float uScale;
-uniform float uInvGain;
-in vec2 vUv;
-out vec4 o;
-void main() {
-  vec2 ndc = vUv * 2.0 - 1.0;
-  vec3 dirW = vec3(ndc.x * uTan * uAspect, ndc.y * uTan, -1.0);
-  vec3 ro = uToGal * (vec3(uCam, 0.0) - uGalC) / uGalS;
-  vec3 rd = uToGal * dirW / uGalS;
-  o = vec4(0.0, 0.0, 0.0, 1.0);
-  if (abs(rd.z) < 1e-6) return;
-  float t = -ro.z / rd.z;
-  if (t <= 0.0) return;
-  vec2 p = ro.xy + rd.xy * t;
-  if (max(abs(p.x), abs(p.y)) >= 1.0) return;
-  vec4 g = texture(uGal, p * 0.5 + 0.5) * uInvGain;
-  float tau = g.g * 1.5;
-  float bulge = exp(-length(p) / 0.075);
-  vec3 E = vec3(0.90, 0.92, 1.0) * g.r
-    + vec3(0.42, 0.70, 1.0) * g.b * 1.6
-    + vec3(1.0, 0.34, 0.60) * g.a
-    + vec3(1.0, 0.78, 0.50) * bulge * 1.2;
-  E *= 0.36 * exp(-0.9 * tau);
-  o = vec4(E * uScale, exp(-tau));
-}`;
-
-// Fond : ciel profond, brume, transmittance de la galaxie, météores.
-const BG_FS = FS_HEAD + `
-uniform sampler2D uNeb;
-uniform sampler2D uHaze;
-uniform vec2 uRes;
-uniform float uAspect;
-uniform float uTime;
-uniform float uScale;
-out vec4 o;
-
-float hash11(float n) {
-  return fract(sin(n) * 43758.5453123);
-}
-vec3 meteor(vec2 p) {
-  float period = 11.0;
-  float k = floor(uTime / period);
-  float f = uTime - k * period;
-  float h1 = hash11(k * 13.1 + 1.0);
-  float h2 = hash11(k * 7.7 + 2.0);
-  float h3 = hash11(k * 3.3 + 3.0);
-  if (h3 > 0.55) return vec3(0.0);
-  float life = 1.3 + 0.8 * h2;
-  if (f > life) return vec3(0.0);
-  float u = f / life;
-  vec2 start = vec2((h1 - 0.5) * uAspect * 1.1, 0.5 + 0.12 * h2);
-  vec2 dir = normalize(vec2(0.82, -0.57));
-  vec2 head = start + dir * (u * 1.9);
-  vec2 tail = head - dir * (0.35 + 0.25 * h3);
-  vec2 pa = p - tail;
-  vec2 ba = head - tail;
-  float hh = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
-  float d = length(pa - ba * hh);
-  float streak = exp(-d * 260.0) * pow(hh, 1.5);
-  float headGlow = exp(-length(p - head) * 180.0);
-  float fade = smoothstep(0.0, 0.12, u) * (1.0 - smoothstep(0.55, 1.0, u));
-  return vec3(0.75, 0.9, 1.0) * (streak * 0.9 + headGlow * 1.6) * fade;
-}
-void main() {
-  vec2 uv = gl_FragCoord.xy / uRes;
-  vec2 p = (uv - 0.5) * vec2(uAspect, 1.0);
-  vec4 n = texture(uNeb, uv);
-  float rr = length(p);
-  vec3 sky = mix(vec3(0.010, 0.014, 0.030), vec3(0.003, 0.004, 0.010), smoothstep(0.2, 1.2, rr));
-  sky += vec3(0.004, 0.006, 0.012) * exp(-abs(p.y + 0.18 * p.x) * 4.0);
-  vec3 haze = texture(uHaze, uv).rgb * 0.035;
-  vec3 col = (sky + haze) * n.a * uScale + n.rgb + meteor(p) * uScale;
-  o = vec4(col, 1.0);
-}`;
-
-// Étoiles lointaines : position dans le repère monde, lumière = PSF de Moffat + piquants
-const STAR_SKY_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec3 aCol;
-layout(location = 2) in vec3 aPar;
-uniform vec2 uCam;
-uniform float uTan;
-uniform float uAspect;
-uniform float uTime;
-uniform float uPR;
-uniform float uMaxPt;
-out vec3 vCol;
-out float vI;
-out float vSpike;
-out float vPhase;
-out float vSize;
-out float vSpikeLen;
-void main() {
-  vec3 V = aPos - vec3(uCam, 0.0);
-  gl_Position = vec4(V.x / (uTan * uAspect), V.y / uTan, V.z, -V.z);
-  float tw = 1.0 + 0.10 * sin(uTime * (0.6 + 1.4 * aPar.y) + 40.0 * aPar.y);
-  vI = aPar.x * tw;
-  vCol = aCol;
-  vSpike = aPar.z;
-  vPhase = aPar.y;
-  float spikeLen = 24.0 * aPar.z;
-  float sz = 4.0 + 9.0 * sqrt(min(aPar.x, 8.0) / 8.0) + 2.0 * spikeLen;
-  vSize = min(sz * uPR, uMaxPt);
-  vSpikeLen = spikeLen * uPR;
-  gl_PointSize = vSize;
-}`;
-
-// Étoiles de la galaxie : position dans le repère galactique, puis transformée
-const STAR_GAL_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec3 aCol;
-layout(location = 2) in vec3 aPar;
-uniform mat3 uToWorld;
-uniform vec3 uGalC;
-uniform float uGalS;
-uniform vec2 uCam;
-uniform float uTan;
-uniform float uAspect;
-uniform float uTime;
-uniform float uPR;
-uniform float uMaxPt;
-out vec3 vCol;
-out float vI;
-out float vSpike;
-out float vPhase;
-out float vSize;
-out float vSpikeLen;
-void main() {
-  vec3 W = uGalC + uGalS * (uToWorld * aPos);
-  vec3 V = W - vec3(uCam, 0.0);
-  gl_Position = vec4(V.x / (uTan * uAspect), V.y / uTan, V.z, -V.z);
-  float tw = 1.0 + 0.10 * sin(uTime * (0.6 + 1.4 * aPar.y) + 40.0 * aPar.y);
-  vI = aPar.x * tw;
-  vCol = aCol;
-  vSpike = aPar.z;
-  vPhase = aPar.y;
-  float spikeLen = 24.0 * aPar.z;
-  float sz = 4.0 + 9.0 * sqrt(min(aPar.x, 8.0) / 8.0) + 2.0 * spikeLen;
-  vSize = min(sz * uPR, uMaxPt);
-  vSpikeLen = spikeLen * uPR;
-  gl_PointSize = vSize;
-}`;
-
-const STAR_FS = FS_HEAD + `
-uniform sampler2D uNeb;
-uniform vec2 uRes;
-uniform float uScale;
-in vec3 vCol;
-in float vI;
-in float vSpike;
-in float vPhase;
-in float vSize;
-in float vSpikeLen;
-out vec4 o;
-void main() {
-  vec2 pc = gl_PointCoord * 2.0 - 1.0;
-  vec2 px = pc * (vSize * 0.5);
-  float ang = (vPhase - 0.5) * 0.35;
-  float ca = cos(ang);
-  float sa = sin(ang);
-  vec2 q = vec2(ca * px.x - sa * px.y, sa * px.x + ca * px.y);
-  float a = 0.42 + 0.30 * sqrt(vI);
-  float psf = pow(1.0 + dot(px, px) / (a * a), -2.2);
-  float L = max(vSpikeLen, 1.0);
-  float spk = vSpike * 0.07 * (exp(-abs(q.y) / 0.35) * exp(-abs(q.x) / L) + exp(-abs(q.x) / 0.35) * exp(-abs(q.y) / L));
-  float win = 1.0 - smoothstep(0.7, 1.0, max(abs(pc.x), abs(pc.y)));
-  float I = (psf + spk) * win * vI;
-  float T = texture(uNeb, gl_FragCoord.xy / uRes).a;
-  o = vec4(vCol * I * T * uScale, 1.0);
-}`;
-
-// Bloom : descente (Karis sur le premier niveau) et remontée (tente)
-const DOWN_FS = FS_HEAD + `
-uniform sampler2D uSrc;
-uniform vec2 uHalf;
-uniform float uKaris;
-in vec2 vUv;
-out vec4 o;
-float lum(vec3 c) {
-  return dot(c, vec3(0.2126, 0.7152, 0.0722));
-}
-void main() {
-  vec3 c0 = texture(uSrc, vUv).rgb;
-  vec3 c1 = texture(uSrc, vUv + vec2(-uHalf.x, -uHalf.y)).rgb;
-  vec3 c2 = texture(uSrc, vUv + vec2(uHalf.x, -uHalf.y)).rgb;
-  vec3 c3 = texture(uSrc, vUv + vec2(-uHalf.x, uHalf.y)).rgb;
-  vec3 c4 = texture(uSrc, vUv + vec2(uHalf.x, uHalf.y)).rgb;
-  vec3 s;
-  if (uKaris > 0.5) {
-    float w0 = 4.0 / (1.0 + lum(c0));
-    float w1 = 1.0 / (1.0 + lum(c1));
-    float w2 = 1.0 / (1.0 + lum(c2));
-    float w3 = 1.0 / (1.0 + lum(c3));
-    float w4 = 1.0 / (1.0 + lum(c4));
-    s = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / (w0 + w1 + w2 + w3 + w4);
-  } else {
-    s = (c0 * 4.0 + c1 + c2 + c3 + c4) / 8.0;
-  }
-  o = vec4(s, 1.0);
-}`;
-
-const UP_FS = FS_HEAD + `
-uniform sampler2D uSrc;
-uniform sampler2D uAdd;
-uniform vec2 uTexel;
-in vec2 vUv;
-out vec4 o;
-void main() {
-  vec2 h = uTexel;
-  vec3 s = texture(uSrc, vUv + vec2(-2.0 * h.x, 0.0)).rgb
-    + 2.0 * texture(uSrc, vUv + vec2(-h.x, h.y)).rgb
-    + texture(uSrc, vUv + vec2(0.0, 2.0 * h.y)).rgb
-    + 2.0 * texture(uSrc, vUv + vec2(h.x, h.y)).rgb
-    + texture(uSrc, vUv + vec2(2.0 * h.x, 0.0)).rgb
-    + 2.0 * texture(uSrc, vUv + vec2(h.x, -h.y)).rgb
-    + texture(uSrc, vUv + vec2(0.0, -2.0 * h.y)).rgb
-    + 2.0 * texture(uSrc, vUv + vec2(-h.x, -h.y)).rgb;
-  o = vec4(s / 12.0 + texture(uAdd, vUv).rgb, 1.0);
-}`;
-
-// Sortie : bloom ajouté, ACES, sRGB, aberration chromatique (optionnelle), vignettage, grain
-const FINAL_FS = FS_HEAD + `
-uniform sampler2D uHdr;
-uniform sampler2D uBloom;
-uniform float uScale;
-uniform float uBloomK;
-uniform float uExposure;
-uniform int uCA;
-uniform float uTime;
-in vec2 vUv;
-out vec4 o;
-
-float hash12(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-vec3 aces(vec3 x) {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-}
-vec3 toSRGB(vec3 c) {
-  c = clamp(c, 0.0, 1.0);
-  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
-}
-void main() {
-  vec2 d = vUv - 0.5;
-  vec3 hdr;
-  if (uCA == 1) {
-    float k = dot(d, d) * 0.010;
-    hdr.r = texture(uHdr, vUv + d * k).r;
-    hdr.g = texture(uHdr, vUv).g;
-    hdr.b = texture(uHdr, vUv - d * k).b;
-  } else {
-    hdr = texture(uHdr, vUv).rgb;
-  }
-  vec3 bloom = texture(uBloom, vUv).rgb;
-  vec3 col = (hdr + bloom * uBloomK) / uScale * uExposure;
-  col = toSRGB(aces(col));
-  float vig = 1.0 - smoothstep(0.25, 1.05, length(d * vec2(1.15, 1.0)) * 1.6);
-  col *= mix(0.6, 1.0, vig);
-  float g = hash12(gl_FragCoord.xy + fract(uTime * 3.7) * 97.0) - 0.5;
-  col += g * 0.02;
-  o = vec4(clamp(col, 0.0, 1.0), 1.0);
-}`;
-
-/* --------------------------------------------------------------------------
-   Données CPU (une seule fois ou au redimensionnement)
-   -------------------------------------------------------------------------- */
+const root = document.documentElement;
 let canvas = null;
 let gl = null;
-let P = {}; // programmes compilés
-let quadVAO = null;
-let galTex = null; // galaxie cuite (vue de face)
-let hazeTex = null; // brume de fond
-let skyBuf = null;
-let skyVAO = null;
-let skyN = 0;
-let skyAspect = 0;
-let galBuf = null;
-let galVAO = null;
-let galN = 0;
-let hdrFloat = false;
-let outScale = 1; // 1 en HDR flottant, 0.25 en 8 bits (valeurs compressées)
-let galGain = 1; // idem pour la texture galactique
-let maxPt = 64;
-let W = 2;
-let H = 2;
-let aspect = 1;
+let parallel = null;
+let maxPoint = 64;
+let P = null; // programmes
+let quad = null;
+let stars = null;
+let cfg = TIERS.high;
+let HDR = 0; // format des images intermédiaires
+let W = 0;
+let H = 0;
 let pr = 1;
-let tierCfg = TIERS.medium;
-let galC = [0, 0, -GAL_D];
-let neb = null; // cible de la galaxie projetée
-let hdr = null; // cible HDR pleine résolution
-let bDown = []; // chaîne de bloom : descente
-let bUp = []; // chaîne de bloom : remontée
-let frameMs = 1000 / 60 - 2;
+let view = null; // géométrie de la page
+
+let noise = null;
+let deep = null;
+let bulge = null;
+let nebula = null;
+let nebJobs = null; // tuiles de la nébuleuse encore à calculer
+let nebLight = 0; // elle apparaît en fondu une fois prête
+let galaxies = []; // trois états de la galaxie, utilisés à tour de rôle
+let scene = null;
+let down = [];
+let up = [];
+let rays = [];
+
+let state = 'off'; // off → compile → bake → run
+let queue = [];
+let pending = null; // images en cours de calcul, pas encore affichées
+let fences = []; // lots de cuisson en cours sur la carte graphique
+let budget = 8;
+let beat = 1000; // durée d'une image sur cette machine quand la carte graphique ne fait rien (ms)
+let stateA = null; // état affiché
+let stateB = null; // état suivant
+let work = null; // état en préparation
+let spinClock = 0;
+let fadeFrom = 0;
+
+let clock = 0;
+let introAt = null;
+let lastNow = 0;
+let lastFrame = 0;
+let frameMs = 16;
 let still = false;
-let lastT = 0;
-let lost = false;
+let rafId = 0;
 let paused = false;
 let hidden = false;
-let rafId = 0;
-let lastFrame = 0;
-let resizeTimer = null;
-let controller = null;
-const mouse = { x: 0, y: 0 };
-const mouseT = { x: 0, y: 0 };
-const cam = { x: 0, y: 0 };
-let scrollN = 0;
-
-function colMajor(M) {
-  return new Float32Array([M[0][0], M[1][0], M[2][0], M[0][1], M[1][1], M[2][1], M[0][2], M[1][2], M[2][2]]);
-}
-
-// R = Rz(phi) · Rx(TILT) : repère galactique -> monde. Son transposé fait le chemin inverse.
-function galaxyRotation(phi) {
-  const c = Math.cos(TILT);
-  const s = Math.sin(TILT);
-  const cp = Math.cos(phi);
-  const sp = Math.sin(phi);
-  const R = [
-    [cp, -sp * c, sp * s],
-    [sp, cp * c, -cp * s],
-    [0, s, c]
-  ];
-  const Rt = [
-    [R[0][0], R[1][0], R[2][0]],
-    [R[0][1], R[1][1], R[2][1]],
-    [R[0][2], R[1][2], R[2][2]]
-  ];
-  return { toWorld: colMajor(R), toGal: colMajor(Rt) };
-}
-
-// La galaxie est placée à droite de l'écran (derrière la photo) sur un écran large.
-function galaxyCenter(asp) {
-  const frac = asp >= 1.1 ? 0.62 : 0.5;
-  const ndcX = (frac - 0.5) * 2;
-  return [ndcX * TAN * asp * GAL_D, 0, -GAL_D];
-}
-
-function rng(seed) {
-  let s = (seed >>> 0) || 1;
-  return () => {
-    s ^= s << 13;
-    s >>>= 0;
-    s ^= s >>> 17;
-    s ^= s << 5;
-    s >>>= 0;
-    return s / 4294967296;
-  };
-}
-
-function gauss(rnd) {
-  const u = Math.max(rnd(), 1e-9);
-  const v = rnd();
-  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
-}
-
-// Répartition des températures d'étoiles : surtout jaunes et blanches, quelques bleues et rouges
-function pickTemp(rnd) {
-  const u = rnd();
-  if (u < 0.55) return 4500 + rnd() * 2000;
-  if (u < 0.8) return 6500 + rnd() * 2500;
-  if (u < 0.92) return 9000 + rnd() * 5000;
-  return 2800 + rnd() * 1400;
-}
-
-// Température de couleur (approximation de Tanner Helland) -> RGB linéaire
-function kelvinToLinear(k) {
-  const t = k / 100;
-  let r;
-  let g;
-  let b;
-  if (t <= 66) {
-    r = 255;
-    g = 99.4708025861 * Math.log(t) - 161.1195681661;
-    b = t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
-  } else {
-    r = 329.698727446 * Math.pow(t - 60, -0.1332047592);
-    g = 288.1221695283 * Math.pow(t - 60, -0.0755148492);
-    b = 255;
-  }
-  const cl = (v) => Math.min(255, Math.max(0, v)) / 255;
-  return [cl(r) ** 2.2, cl(g) ** 2.2, cl(b) ** 2.2];
-}
-
-// Étoiles lointaines : luminosité en loi de puissance (beaucoup de faibles, très peu de brillantes),
-// plus denses dans une bande diagonale (Voie lactée). Les plus brillantes ont des piquants.
-function buildSky(asp) {
-  const rnd = rng(7321);
-  const out = new Float32Array(SKY_MAX * 9);
-  const nb = [-Math.SQRT1_2, Math.SQRT1_2];
-  let n = 0;
-  let guard = 0;
-  while (n < SKY_MAX && guard < SKY_MAX * 30) {
-    guard++;
-    let dx = (rnd() * 2 - 1) * 1.1 * TAN * asp;
-    let dy = (rnd() * 2 - 1) * 1.1 * TAN;
-    let dz = -1;
-    const inv = 1 / Math.hypot(dx, dy, dz);
-    dx *= inv;
-    dy *= inv;
-    dz *= inv;
-    const dd = dx * nb[0] + dy * nb[1];
-    if (rnd() > 0.2 + 0.8 * Math.exp(-(dd * dd) / (2 * 0.18 * 0.18))) continue;
-    const I = Math.min(8, 0.03 * Math.pow(Math.max(rnd(), 1e-4), -0.6));
-    const depth = 6 + 44 * Math.pow(rnd(), 1.4);
-    const col = kelvinToLinear(pickTemp(rnd));
-    const o = n * 9;
-    out[o] = dx * depth;
-    out[o + 1] = dy * depth;
-    out[o + 2] = dz * depth;
-    out[o + 3] = col[0];
-    out[o + 4] = col[1];
-    out[o + 5] = col[2];
-    out[o + 6] = I;
-    out[o + 7] = rnd();
-    out[o + 8] = I > 1.2 ? Math.min(1, (I - 1.2) / 4) : 0;
-    n++;
-  }
-  return { data: out.subarray(0, n * 9), n };
-}
-
-// Étoiles de la galaxie : dans les bras (jeunes, bleutées) et le bulbe (anciennes, chaudes)
-function buildGal() {
-  const rnd = rng(911);
-  const out = new Float32Array(GAL_MAX * 9);
-  for (let i = 0; i < GAL_MAX; i++) {
-    let r;
-    let th;
-    let young;
-    if (rnd() < 0.12) {
-      r = Math.abs(gauss(rnd)) * 0.12;
-      th = rnd() * 2 * Math.PI;
-      young = false;
-    } else {
-      r = Math.pow(rnd(), 0.55) * 0.97 + 0.03;
-      const inter = rnd() < 0.3;
-      const arm = rnd() < 0.5 ? 0 : Math.PI;
-      th = inter ? rnd() * 2 * Math.PI : 2.3 * Math.log(r + 0.12) + arm + gauss(rnd) * (0.16 + 0.22 * r);
-      young = !inter;
-    }
-    const z = Math.max(-0.2, Math.min(0.2, gauss(rnd) * 0.03));
-    const col = kelvinToLinear(young ? 9000 + rnd() * 6000 : pickTemp(rnd));
-    const I = Math.min(4, 0.03 * Math.pow(Math.max(rnd(), 1e-4), -0.8));
-    const o = i * 9;
-    out[o] = r * Math.cos(th);
-    out[o + 1] = r * Math.sin(th);
-    out[o + 2] = z;
-    out[o + 3] = col[0];
-    out[o + 4] = col[1];
-    out[o + 5] = col[2];
-    out[o + 6] = I;
-    out[o + 7] = rnd();
-    out[o + 8] = 0;
-  }
-  return out;
-}
+let lost = false;
+let failed = null;
+let resizeTimer = 0;
+const mouse = { x: 0, y: 0, tx: 0, ty: 0, at: 0 };
+const hover = { x: 0, y: 0, k: 0, on: 0 }; // étoile du menu survolée
 
 /* --------------------------------------------------------------------------
-   Compilation et ressources GPU
+   Outils WebGL
    -------------------------------------------------------------------------- */
-function compile(type, src) {
-  const s = gl.createShader(type);
-  gl.shaderSource(s, src);
-  gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-    const log = gl.getShaderInfoLog(s);
-    gl.deleteShader(s);
-    throw new Error(log || 'compilation impossible');
+function makeProgram(name, vs, fs) {
+  const prog = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    gl.attachShader(prog, s);
   }
-  return s;
+  gl.linkProgram(prog);
+  return { prog, name, at: new Map() };
 }
 
-function program(vs, fs) {
-  const p = gl.createProgram();
-  const a = compile(gl.VERTEX_SHADER, vs);
-  const b = compile(gl.FRAGMENT_SHADER, fs);
-  gl.attachShader(p, a);
-  gl.attachShader(p, b);
-  gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-    const log = gl.getProgramInfoLog(p);
-    throw new Error(log || 'édition de liens impossible');
-  }
-  gl.deleteShader(a);
-  gl.deleteShader(b);
-  return { prog: p, cache: {} };
+function checkProgram(p) {
+  if (gl.getProgramParameter(p.prog, gl.LINK_STATUS)) return;
+  const logs = gl.getAttachedShaders(p.prog).map((s) => gl.getShaderInfoLog(s)).filter(Boolean);
+  throw new Error(`shader « ${p.name} » : ${logs.join('\n') || gl.getProgramInfoLog(p.prog)}`);
 }
 
-function loc(p, name) {
-  if (!(name in p.cache)) p.cache[name] = gl.getUniformLocation(p.prog, name);
-  return p.cache[name];
+let current = null;
+function use(p) {
+  current = p;
+  gl.useProgram(p.prog);
 }
-
-function bindTex2D(unit, tex, p, name) {
+function loc(name) {
+  if (!current.at.has(name)) current.at.set(name, gl.getUniformLocation(current.prog, name));
+  return current.at.get(name);
+}
+const u1 = (n, x) => gl.uniform1f(loc(n), x);
+const u2 = (n, x, y) => gl.uniform2f(loc(n), x, y);
+const u3 = (n, x, y, z) => gl.uniform3f(loc(n), x, y, z);
+function tex(unit, name, t, target = gl.TEXTURE_2D) {
   gl.activeTexture(gl.TEXTURE0 + unit);
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.uniform1i(loc(p, name), unit);
+  gl.bindTexture(target, t);
+  gl.uniform1i(loc(name), unit);
 }
 
-// Cible de rendu : RGBA16F si les flottants sont disponibles, sinon RGBA8 (valeurs réduites)
-function makeTarget(w, h) {
-  const tex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  if (hdrFloat) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
-  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+function makeTarget(w, h, format) {
+  w = Math.max(2, Math.round(w));
+  h = Math.max(2, Math.round(h));
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, format, w, h);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   const fbo = gl.createFramebuffer();
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-  const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  if (!ok) throw new Error('cible de rendu incomplète');
-  return { tex, fbo, w, h };
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('cible de rendu incomplète');
+  return { tex: t, fbo, w, h };
 }
 
-function freeTarget(t) {
+function free(t) {
   if (!t) return;
   gl.deleteTexture(t.tex);
   gl.deleteFramebuffer(t.fbo);
 }
 
-function createTargets() {
-  neb = makeTarget(Math.max(16, Math.round(W * tierCfg.neb)), Math.max(16, Math.round(H * tierCfg.neb)));
-  hdr = makeTarget(W, H);
-  bDown = [];
-  bUp = [];
-  let w = W;
-  let h = H;
-  for (let i = 0; i < tierCfg.bloom; i++) {
-    w = Math.max(2, w >> 1);
-    h = Math.max(2, h >> 1);
-    bDown.push(makeTarget(w, h));
-  }
-  for (let i = 0; i < tierCfg.bloom - 1; i++) bUp.push(makeTarget(bDown[i].w, bDown[i].h));
-}
-
-function freeTargets() {
-  freeTarget(neb);
-  freeTarget(hdr);
-  bDown.forEach(freeTarget);
-  bUp.forEach(freeTarget);
-  neb = null;
-  hdr = null;
-  bDown = [];
-  bUp = [];
-}
-
-function starVAO(buf) {
-  const vao = gl.createVertexArray();
-  gl.bindVertexArray(vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 36, 0);
-  gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 36, 12);
-  gl.enableVertexAttribArray(2);
-  gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 36, 24);
-  gl.bindVertexArray(null);
-  return vao;
-}
-
-function uploadSky(asp) {
-  const { data, n } = buildSky(asp);
-  skyN = n;
-  skyAspect = asp;
-  gl.bindBuffer(gl.ARRAY_BUFFER, skyBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-}
-
-// Cuisson d'une texture plein cadre, une seule fois : setup() règle les uniformes du programme
-function bakeTexture(p, size, setup) {
-  const target = makeTarget(size, size);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
-  gl.viewport(0, 0, size, size);
-  gl.disable(gl.BLEND);
-  gl.useProgram(p.prog);
-  gl.bindVertexArray(quadVAO);
-  setup();
+function drawQuad() {
+  gl.bindVertexArray(quad);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.deleteFramebuffer(target.fbo);
-  return target.tex;
 }
 
-function buildGL() {
-  // Après une perte de contexte, les anciennes ressources ne valent plus rien
-  neb = null;
-  hdr = null;
-  bDown = [];
-  bUp = [];
-  gl = canvas.getContext('webgl2', GL_OPTS);
-  if (!gl) throw new Error('WebGL 2 indisponible');
-  hdrFloat = !!(gl.getExtension('EXT_color_buffer_float') && gl.getExtension('EXT_float_blend'));
-  outScale = hdrFloat ? 1 : 0.25;
-  galGain = hdrFloat ? 1 : 0.4;
-  maxPt = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1];
-  P = {
-    bake: program(VS_FULL, BAKE_FS),
-    haze: program(VS_FULL, HAZE_FS),
-    neb: program(VS_FULL, NEB_FS),
-    bg: program(VS_FULL, BG_FS),
-    starSky: program(STAR_SKY_VS, STAR_FS),
-    starGal: program(STAR_GAL_VS, STAR_FS),
-    down: program(VS_FULL, DOWN_FS),
-    up: program(VS_FULL, UP_FS),
-    final: program(VS_FULL, FINAL_FS)
-  };
+function target(t) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, t ? t.fbo : null);
+  gl.viewport(0, 0, t ? t.w : W, t ? t.h : H);
+}
 
-  quadVAO = gl.createVertexArray();
-  gl.bindVertexArray(quadVAO);
-  const qb = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, qb);
+/* --------------------------------------------------------------------------
+   Géométrie de la page : la photo donne le centre de la galaxie
+   -------------------------------------------------------------------------- */
+// Position dans la page, sans tenir compte des transformations (la plongée agrandit l'accueil)
+function layoutBox(el) {
+  let x = 0;
+  let y = 0;
+  for (let e = el; e; e = e.offsetParent) {
+    x += e.offsetLeft;
+    y += e.offsetTop;
+  }
+  return { x, y, w: el.offsetWidth, h: el.offsetHeight };
+}
+
+// Rectangle qui contient toute la galaxie vue en perspective, limité aux abords de l'écran :
+// ce qui est juste derrière le bord doit exister, puisque la rotation l'amène à l'image
+function galaxyBox(aspect, core, [cp, sp, ci, si], radius) {
+  const R = 1.1 * radius;
+  let [x0, y0, x1, y1] = [9, 9, -9, -9];
+  for (let i = 0; i < 64; i++) {
+    const u = R * Math.cos((i / 32) * Math.PI);
+    const v = R * Math.sin((i / 32) * Math.PI);
+    const k = 2.6 / (2.6 + v * si); // même recul que DIST dans les shaders
+    const x = (u * cp - v * sp * ci) * k;
+    const y = (u * sp + v * cp * ci) * k;
+    [x0, y0, x1, y1] = [Math.min(x0, x), Math.min(y0, y), Math.max(x1, x), Math.max(y1, y)];
+  }
+  const m = 0.2;
+  x0 = Math.max(x0, -core[0] * aspect - m);
+  x1 = Math.min(x1, (1 - core[0]) * aspect + m);
+  y0 = Math.max(y0, -core[1] - m);
+  y1 = Math.min(y1, 1 - core[1] + m);
+  return [(x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0];
+}
+
+function readView() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const hero = document.getElementById('accueil');
+  const calm = !hero || (!hero.classList.contains('warping-dive') && !hero.style.transform);
+  const card = document.querySelector('.avatar-card');
+  // Accueil masqué (secteur ouvert) : on garde la dernière position connue
+  let a = (view && view.photo) || { x: w * 0.68 - 120, y: h * 0.5 - 120, w: 240, h: 240 };
+  if (card && card.offsetWidth) {
+    const r = card.getBoundingClientRect();
+    a = calm ? { x: r.left, y: r.top, w: r.width, h: r.height } : layoutBox(card);
+  }
+  const nav = [...document.querySelectorAll('.star-nav-node')].slice(0, 4).map((n) => {
+    const el = n.querySelector('.star-nav-core') || n;
+    const r = el.getBoundingClientRect();
+    const b = calm ? { x: r.left, y: r.top, w: r.width, h: r.height } : layoutBox(el);
+    const m = /#([0-9a-f]{6})/i.exec(getComputedStyle(n).getPropertyValue('--star-color'));
+    const v = m ? parseInt(m[1], 16) : 0xffffff;
+    const lin = (k) => Math.pow(((v >> k) & 255) / 255, 2.2);
+    return { el: n, x: (b.x + b.w / 2) / w, y: 1 - (b.y + b.h / 2) / h, col: [lin(16), lin(8), lin(0)] };
+  });
+  // Zone du texte (en fractions d'écran), où l'on ne met pas de grosse étoile
+  const content = document.querySelector('.hero-content');
+  let text = (view && view.text) || [0.08, 0.14, 0.47, 0.86];
+  if (calm && content && content.offsetWidth) {
+    const r = content.getBoundingClientRect();
+    text = [r.left / w - 0.03, 1 - r.bottom / h - 0.04, r.right / w + 0.03, 1 - r.top / h + 0.04];
+  }
+  const aspect = w / h;
+  const orientation = (aspect > 1.1 ? 33 : 56) * DEG;
+  const core = [(a.x + a.w / 2) / w, 1 - (a.y + a.h / 2) / h, a.w / 2 / h];
+  const tilt = [Math.cos(orientation), Math.sin(orientation), Math.cos(INCLINATION), Math.sin(INCLINATION)];
+  const radius = Math.min(0.8, 0.3 + aspect * 0.33);
+  return { aspect, core, tilt, radius, nav, text, photo: a, box: galaxyBox(aspect, core, tilt, radius) };
+}
+
+function setView() {
+  u1('uAspect', view.aspect);
+  u3('uCore', ...view.core);
+  gl.uniform4f(loc('uTilt'), ...view.tilt);
+  u1('uGR', view.radius);
+  gl.uniform4f(loc('uBox'), ...view.box);
+}
+
+/* --------------------------------------------------------------------------
+   Construction
+   -------------------------------------------------------------------------- */
+function compileAll() {
+  const V = S.VS_FULL;
+  P = {
+    noise: makeProgram('noise', V, S.NOISE_FS),
+    deep: makeProgram('deep', V, S.DEEP_FS),
+    galaxy: makeProgram('galaxy', V, S.GALAXY_FS),
+    bulge: makeProgram('bulge', V, S.BULGE_FS),
+    neb: makeProgram('neb', V, S.NEB_FS.replace(/NEB_M/g, S.NEB_M.toFixed(3))),
+    comp: makeProgram('comp', V, S.COMP_FS.replace(/NEB_M/g, S.NEB_M.toFixed(3))),
+    star: makeProgram('star', S.STAR_VS.replace(/NEB_M/g, S.NEB_M.toFixed(3)), S.STAR_FS),
+    down: makeProgram('down', V, S.DOWN_FS),
+    up: makeProgram('up', V, S.UP_FS),
+    rays: makeProgram('rays', V, S.RAYS_FS),
+    final: makeProgram('final', V, S.FINAL_FS)
+  };
+}
+
+// Vérifie les programmes dès qu'ils sont prêts. Sans compilation parallèle, la vérification attend
+// le pilote : un seul programme par image, pour ne pas figer la page.
+function programsReady() {
+  const left = Object.values(P).filter((p) => !p.ok);
+  for (const p of left) {
+    if (parallel && !gl.getProgramParameter(p.prog, parallel.COMPLETION_STATUS_KHR)) return false;
+    checkProgram(p);
+    p.ok = true;
+    if (!parallel) return left.length === 1;
+  }
+  return true;
+}
+
+function buildQuad() {
+  quad = gl.createVertexArray();
+  gl.bindVertexArray(quad);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
   gl.bindVertexArray(null);
-
-  const bakeSize = (TIERS[getQuality().tier] || TIERS.medium).bake;
-  galTex = bakeTexture(P.bake, bakeSize, () => gl.uniform1f(loc(P.bake, 'uGain'), galGain));
-  hazeTex = bakeTexture(P.haze, HAZE_SIZE, () => {});
-
-  const gal = buildGal();
-  galN = GAL_MAX;
-  galBuf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, galBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, gal, gl.STATIC_DRAW);
-  galVAO = starVAO(galBuf);
-
-  skyBuf = gl.createBuffer();
-  skyVAO = starVAO(skyBuf);
-  skyAspect = 0;
 }
 
-// Contrôle de sortie : si l'image est entièrement noire, on bascule en 2D plutôt que d'afficher du noir
-function outputLooksValid() {
-  const buf = new Uint8Array(16 * 4);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.readPixels(Math.floor(W * 0.62), Math.floor(H * 0.5), 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-  let sum = 0;
-  for (let i = 0; i < buf.length; i += 4) sum += buf[i] + buf[i + 1] + buf[i + 2];
-  return sum > 0;
+// Générateur à graine fixe : la même galaxie à chaque visite
+function randomFrom(seed) {
+  let s = seed;
+  return () => {
+    s = (s * 16807) % 2147483647;
+    return s / 2147483647;
+  };
+}
+
+// Étoiles individuelles : d'abord celles du disque, puis les étoiles proches, plus grosses
+function buildStars() {
+  if (stars) {
+    gl.deleteVertexArray(stars.vao);
+    gl.deleteBuffer(stars.buf);
+  }
+  const rnd = randomFrom(20260);
+  const gauss = () => rnd() + rnd() + rnd() - 1.5;
+  const data = [];
+  for (let i = 0; i < cfg.stars; i++) {
+    const R = Math.min(1.05, 0.14 - 0.34 * Math.log(1 - rnd() * 0.94));
+    const inArm = rnd() < 0.72;
+    const a = inArm ? 2.75 * Math.log(R / 0.1) + (rnd() < 0.5 ? 0 : Math.PI) + (gauss() * 0.22) / (0.25 + R) - 0.1 : rnd() * Math.PI * 2;
+    const hot = inArm && rnd() < 0.75;
+    const mag = Math.pow(rnd(), 14);
+    const lum = 0.05 + 0.16 * rnd() + 1.7 * mag;
+    const c = hot ? [0.5 + 0.2 * rnd(), 0.72, 1] : [1, 0.74 + 0.16 * rnd(), 0.5 + 0.3 * rnd()];
+    data.push(Math.cos(a) * R, Math.sin(a) * R, gauss() * 0.016, 0, ...c, lum, rnd(), mag > 0.12 ? 0.0065 : 0.0040);
+  }
+  // Étoiles proches, à l'écart du texte et de la photo
+  const [tx0, ty0, tx1, ty1] = view.text;
+  const spots = [];
+  for (let k = 0; spots.length < cfg.near && k < 900; k++) {
+    const x = rnd();
+    const y = rnd();
+    const dx = (x - view.core[0]) * view.aspect;
+    const dy = y - view.core[1];
+    if (Math.hypot(dx, dy) < view.core[2] * 1.7) continue;
+    if (x > tx0 && x < tx1 && y > ty0 && y < ty1) continue;
+    if (spots.some((p) => Math.hypot((p[0] - x) * view.aspect, p[1] - y) < 0.13)) continue;
+    if (view.nav.some((n) => Math.hypot((n.x - x) * view.aspect, n.y - y) < 0.12)) continue;
+    spots.push([x, y]);
+  }
+  const tints = [[0.62, 0.78, 1], [1, 0.93, 0.86], [1, 0.76, 0.52], [0.78, 0.88, 1], [1, 0.62, 0.42]];
+  spots.forEach(([x, y], i) => {
+    const big = i < 3 ? 1 : i < 9 ? 0.55 : 0.28;
+    data.push(x, y, 0.4 + big, 1, ...tints[i % tints.length], big * 2.4, rnd(), 0.030 + 0.115 * big);
+  });
+  const buf = gl.createBuffer();
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  [[0, 4, 0], [1, 4, 16], [2, 2, 32]].forEach(([i, n, at]) => {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, n, gl.FLOAT, false, 40, at);
+  });
+  gl.bindVertexArray(null);
+  stars = { vao, buf, n: data.length / 10 };
+}
+
+function buildScreenTargets() {
+  [scene, ...down, ...up, ...rays].forEach(free);
+  scene = makeTarget(W, H, HDR);
+  down = [];
+  up = [];
+  for (let i = 1; i <= cfg.bloom; i++) down.push(makeTarget(W / 2 ** i, H / 2 ** i, HDR));
+  for (let i = 0; i < cfg.bloom - 1; i++) up.push(makeTarget(down[i].w, down[i].h, HDR));
+  rays = [0, 1].map(() => makeTarget(cfg.rays ? W / 4 : 2, cfg.rays ? H / 4 : 2, HDR));
 }
 
 /* --------------------------------------------------------------------------
-   Passes de rendu
+   Cuissons : une file de petites tâches, dosée pour laisser la page fluide
    -------------------------------------------------------------------------- */
-function renderGalaxy(rot) {
-  const p = P.neb;
-  gl.bindFramebuffer(gl.FRAMEBUFFER, neb.fbo);
-  gl.viewport(0, 0, neb.w, neb.h);
-  gl.disable(gl.BLEND);
-  gl.useProgram(p.prog);
-  gl.bindVertexArray(quadVAO);
-  bindTex2D(0, galTex, p, 'uGal');
-  gl.uniformMatrix3fv(loc(p, 'uToGal'), false, rot.toGal);
-  gl.uniform3f(loc(p, 'uGalC'), galC[0], galC[1], galC[2]);
-  gl.uniform1f(loc(p, 'uGalS'), GAL_S);
-  gl.uniform1f(loc(p, 'uTan'), TAN);
-  gl.uniform1f(loc(p, 'uAspect'), aspect);
-  gl.uniform2f(loc(p, 'uCam'), cam.x, cam.y);
-  gl.uniform1f(loc(p, 'uScale'), outScale);
-  gl.uniform1f(loc(p, 'uInvGain'), 1 / galGain);
-  gl.drawArrays(gl.TRIANGLES, 0, 3);
+function tiles(t, tw, th, cost, draw) {
+  const jobs = [];
+  for (let y = 0; y < t.h; y += th) {
+    for (let x = 0; x < t.w; x += tw) {
+      jobs.push({
+        cost,
+        run() {
+          target(t);
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(x, y, tw, th);
+          draw();
+          gl.disable(gl.SCISSOR_TEST);
+        }
+      });
+    }
+  }
+  return jobs;
 }
 
-function renderScene(t, rot) {
-  gl.bindFramebuffer(gl.FRAMEBUFFER, hdr.fbo);
-  gl.viewport(0, 0, W, H);
+function noiseJobs(n) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_3D, t);
+  gl.texStorage3D(gl.TEXTURE_3D, 6, gl.RGBA8, n, n, n);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R].forEach((w) => gl.texParameteri(gl.TEXTURE_3D, w, gl.REPEAT));
+  const fbo = gl.createFramebuffer();
+  noise = { tex: t, n, ready: false };
+  return Array.from({ length: n }, (_, z) => ({
+    cost: 0.4,
+    run() {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, 0, z);
+      gl.viewport(0, 0, n, n);
+      use(P.noise);
+      u1('uZ', (z + 0.5) / n);
+      drawQuad();
+      if (z < n - 1) return;
+      gl.deleteFramebuffer(fbo);
+      gl.bindTexture(gl.TEXTURE_3D, t);
+      gl.generateMipmap(gl.TEXTURE_3D);
+      noise.ready = true;
+    }
+  }));
+}
+
+function deepJobs(t) {
+  return tiles(t, 480, 270, 1, () => {
+    use(P.deep);
+    setView();
+    tex(0, 'uNoise', noise.tex, gl.TEXTURE_3D);
+    u2('uRes', t.w, t.h);
+    u1('uPR', pr);
+    drawQuad();
+  });
+}
+
+function drawBulge(t) {
+  target(t);
+  use(P.bulge);
+  setView();
+  drawQuad();
+}
+
+// Position d'une étoile du menu dans le repère de la scène
+const navAt = (n) => [(n.x - view.core[0]) * view.aspect, n.y - view.core[1]];
+
+function nebulaJobs(t) {
+  return tiles(t, 112, 64, 2, () => {
+    use(P.neb);
+    setView();
+    tex(0, 'uNoise', noise.tex, gl.TEXTURE_3D);
+    gl.uniform1i(loc('uSteps'), cfg.nebSteps);
+    for (let i = 0; i < 4; i++) {
+      const n = view.nav[i];
+      u3(`uNav[${i}]`, ...(n ? navAt(n) : [9, 9]), n ? 1 : 0);
+      u3(`uNavCol[${i}]`, ...(n ? n.col : [0, 0, 0]));
+    }
+    drawQuad();
+  });
+}
+
+function galaxyJobs(t, phase, samples) {
+  return tiles(t, 72, 64, 1.4, () => {
+    use(P.galaxy);
+    setView();
+    tex(0, 'uNoise', noise.tex, gl.TEXTURE_3D);
+    u2('uRes', t.w, t.h);
+    u1('uPhase', phase);
+    gl.uniform1i(loc('uSteps'), cfg.steps);
+    gl.uniform1i(loc('uSamples'), samples);
+    drawQuad();
+  });
+}
+
+const galaxyTarget = () => makeTarget(view.box[2] * H, view.box[3] * H, gl.RGBA16F);
+const phaseAt = (t) => START_PHASE + SPIN * t;
+
+// Tout ce qui dépend de la taille de l'écran. Les anciennes images restent affichées pendant ce temps.
+function queueBakes() {
+  queue = [];
+  work = null;
+  if (pending) Object.values(pending).forEach(free); // calcul interrompu par un autre redimensionnement
+  const F = gl.RGBA16F;
+  const next = {
+    deep: makeTarget(W, H, F),
+    bulge: makeTarget(W / 4, H / 4, F),
+    nebula: makeTarget(W * cfg.neb, H * cfg.neb, F),
+    galaxy: galaxyTarget()
+  };
+  pending = next;
+  // Animée, la scène s'affiche dès que possible : premier état allégé, nébuleuse calculée ensuite
+  const later = nebulaJobs(next.nebula);
+  const quick = cfg.evolve && !still;
+  if (!noise || !noise.ready || noise.n !== cfg.noise) {
+    if (noise) gl.deleteTexture(noise.tex);
+    queue.push(...noiseJobs(cfg.noise));
+  }
+  const t0 = clock;
+  queue.push({ cost: 1, run: () => drawBulge(next.bulge) });
+  queue.push(...deepJobs(next.deep), ...galaxyJobs(next.galaxy, phaseAt(t0), quick ? 1 : cfg.samples));
+  if (!quick) queue.push(...later);
+  queue.push({
+    cost: 0,
+    run() {
+      if (!looksValid(next.galaxy)) throw new Error('image vide');
+      pending = null;
+      [deep, bulge, nebula, ...galaxies].forEach(free);
+      ({ deep, bulge, nebula } = next);
+      nebJobs = quick ? later : null;
+      nebLight = quick ? 0 : 1;
+      galaxies = [next.galaxy];
+      if (quick) galaxies.push(galaxyTarget(), galaxyTarget());
+      spinClock = t0;
+      stateA = { t: galaxies[0], at: t0 };
+      stateB = null;
+    }
+  });
+}
+
+// Contrôle : une galaxie entièrement noire trahit un pilote défaillant, mieux vaut alors le fond 2D
+function looksValid(t) {
+  const px = new Float32Array(4 * 16);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo);
+  gl.readPixels(Math.floor((0.5 - view.box[0] / view.box[2]) * t.w), Math.floor((0.5 - view.box[1] / view.box[3]) * t.h), 4, 4, gl.RGBA, gl.FLOAT, px);
+  return px.some((v, i) => i % 4 < 3 && v > 0);
+}
+
+// Exécute quelques tâches de cuisson. Renvoie true quand tout est terminé.
+function runQueue(now) {
+  while (fences.length && gl.getSyncParameter(fences[0].sync, gl.SYNC_STATUS) === gl.SIGNALED) {
+    const { sync, at } = fences.shift();
+    gl.deleteSync(sync);
+    // Lot fini dès l'image suivante : on en donne plus. S'il a fallu attendre, on en donne moins.
+    const wait = (now - at) / Math.max(16.7, beat);
+    budget = Math.min(60, Math.max(1, budget * (wait < 1.6 ? 1.5 : wait > 3.3 ? 0.6 : 1)));
+  }
+  if (!queue.length) return !fences.length;
+  // Jamais plus de deux lots d'avance ; la dernière tâche relit des pixels, elle attend tous les autres
+  if (fences.length > (queue.length > 1 ? 1 : 0)) return false;
+  let left = budget;
+  do {
+    const job = queue.shift();
+    job.run();
+    left -= job.cost;
+  } while (queue.length > 1 && left > 0);
+  fences.push({ sync: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0), at: now });
+  gl.flush();
+  return false;
+}
+
+// La nébuleuse se calcule derrière la scène déjà affichée, puis s'allume
+function stepNebula(dt) {
+  if (nebJobs) {
+    // Le débit dépend de la puissance mesurée pendant la première cuisson
+    const n = Math.min(5, Math.max(1, Math.round(budget / 12)));
+    nebJobs.splice(0, n).forEach((job) => job.run());
+    if (!nebJobs.length) nebJobs = null;
+  } else nebLight = Math.min(1, nebLight + dt / 1.8);
+}
+
+/* Rotation : A (affiché) → B (prochain), pendant qu'un troisième état se prépare */
+function stepSpin(dt) {
+  if (!cfg.evolve || galaxies.length < 3) return;
+  spinClock = Math.min(spinClock + dt, stateB ? stateB.at : stateA.at + PERIOD);
+  if (nebJobs) return; // une chose à la fois
+  if (!work) {
+    const busy = [stateA.t, stateB && stateB.t];
+    const at = (stateB || stateA).at + PERIOD;
+    const t = galaxies.find((g) => !busy.includes(g));
+    const jobs = galaxyJobs(t, phaseAt(at), cfg.samples);
+    work = { t, at, jobs, total: jobs.length, from: spinClock };
+  }
+  if (work.jobs.length) {
+    // Le premier état se prépare vite, les suivants sont étalés jusqu'au moment où on en a besoin
+    const end = stateB ? stateB.at : work.from + PERIOD * 0.3;
+    const span = Math.max(0.5, (end - work.from) * 0.9);
+    const want = Math.ceil(Math.min(1, (spinClock - work.from + dt) / span) * work.total);
+    let n = Math.min(3, want - (work.total - work.jobs.length));
+    while (n-- > 0 && work.jobs.length) work.jobs.shift().run();
+  } else if (!stateB) {
+    stateB = { t: work.t, at: work.at };
+    fadeFrom = spinClock;
+    work = null;
+  } else if (spinClock >= stateB.at) {
+    stateA = stateB;
+    stateB = { t: work.t, at: work.at };
+    fadeFrom = stateA.at;
+    work = null;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Une image
+   -------------------------------------------------------------------------- */
+const smooth = (a, b, x) => {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
+
+function draw() {
+  const t = clock;
+  const I = still ? 99 : t - introAt;
+  const light = smooth(0.1, 2.6, I);
+  const starsK = smooth(0, 1.2, I);
+  const ring = smooth(0.2, 0.9, I) * (1 + 1.8 * Math.exp(-(((I - 1.2) / 0.45) ** 2)));
+  const b = stateB || stateA;
+  const fade = stateB ? Math.min(1, Math.max(0, (spinClock - fadeFrom) / Math.max(0.01, stateB.at - fadeFrom))) : 0;
+
   gl.disable(gl.BLEND);
-  gl.bindVertexArray(quadVAO);
+  target(scene);
+  use(P.comp);
+  setView();
+  tex(0, 'uDeep', deep.tex);
+  tex(1, 'uGalA', stateA.t.tex);
+  tex(2, 'uGalB', b.t.tex);
+  tex(3, 'uBulge', bulge.tex);
+  tex(4, 'uNeb', nebula.tex);
+  u2('uCam', mouse.x * 0.012, mouse.y * 0.012);
+  gl.uniform4f(loc('uHover'), hover.x, hover.y, hover.k, smooth(0, 1, nebLight));
+  u3('uFade', fade, SPIN * (spinClock - stateA.at), SPIN * (spinClock - b.at));
+  u1('uTime', t);
+  u2('uRes', W, H);
+  u3('uLight', light, starsK, ring);
+  drawQuad();
 
-  let p = P.bg;
-  gl.useProgram(p.prog);
-  bindTex2D(0, neb.tex, p, 'uNeb');
-  bindTex2D(1, hazeTex, p, 'uHaze');
-  gl.uniform2f(loc(p, 'uRes'), W, H);
-  gl.uniform1f(loc(p, 'uAspect'), aspect);
-  gl.uniform1f(loc(p, 'uTime'), t);
-  gl.uniform1f(loc(p, 'uScale'), outScale);
-  gl.drawArrays(gl.TRIANGLES, 0, 3);
-
+  // Étoiles individuelles
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE);
-
-  p = P.starSky;
-  gl.useProgram(p.prog);
-  bindTex2D(0, neb.tex, p, 'uNeb');
-  gl.uniform2f(loc(p, 'uRes'), W, H);
-  gl.uniform2f(loc(p, 'uCam'), cam.x, cam.y);
-  gl.uniform1f(loc(p, 'uTan'), TAN);
-  gl.uniform1f(loc(p, 'uAspect'), aspect);
-  gl.uniform1f(loc(p, 'uTime'), t);
-  gl.uniform1f(loc(p, 'uPR'), pr);
-  gl.uniform1f(loc(p, 'uMaxPt'), maxPt);
-  gl.uniform1f(loc(p, 'uScale'), outScale);
-  gl.bindVertexArray(skyVAO);
-  gl.drawArrays(gl.POINTS, 0, Math.min(tierCfg.sky, skyN));
-
-  p = P.starGal;
-  gl.useProgram(p.prog);
-  bindTex2D(0, neb.tex, p, 'uNeb');
-  gl.uniform2f(loc(p, 'uRes'), W, H);
-  gl.uniform2f(loc(p, 'uCam'), cam.x, cam.y);
-  gl.uniform1f(loc(p, 'uTan'), TAN);
-  gl.uniform1f(loc(p, 'uAspect'), aspect);
-  gl.uniform1f(loc(p, 'uTime'), t);
-  gl.uniform1f(loc(p, 'uPR'), pr);
-  gl.uniform1f(loc(p, 'uMaxPt'), maxPt);
-  gl.uniform1f(loc(p, 'uScale'), outScale);
-  gl.uniformMatrix3fv(loc(p, 'uToWorld'), false, rot.toWorld);
-  gl.uniform3f(loc(p, 'uGalC'), galC[0], galC[1], galC[2]);
-  gl.uniform1f(loc(p, 'uGalS'), GAL_S);
-  gl.bindVertexArray(galVAO);
-  gl.drawArrays(gl.POINTS, 0, Math.min(tierCfg.gal, galN));
-
+  use(P.star);
+  setView();
+  tex(0, 'uGalA', stateA.t.tex);
+  tex(1, 'uNeb', nebula.tex);
+  u1('uNebK', smooth(0, 1, nebLight));
+  u1('uRotNow', phaseAt(spinClock));
+  u1('uRotA', phaseAt(stateA.at));
+  u1('uTime', t);
+  u2('uRes', W, H);
+  u2('uCam', mouse.x * 0.012, mouse.y * 0.012);
+  u3('uLight', light, starsK, ring);
+  u1('uMaxPt', maxPoint);
+  gl.bindVertexArray(stars.vao);
+  gl.drawArrays(gl.POINTS, 0, stars.n);
   gl.disable(gl.BLEND);
-}
 
-function renderBloom() {
-  const n = bDown.length;
-  const pd = P.down;
-  for (let i = 0; i < n; i++) {
-    const src = i === 0 ? hdr : bDown[i - 1];
-    const dst = bDown[i];
-    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-    gl.viewport(0, 0, dst.w, dst.h);
-    gl.useProgram(pd.prog);
-    gl.bindVertexArray(quadVAO);
-    bindTex2D(0, src.tex, pd, 'uSrc');
-    gl.uniform2f(loc(pd, 'uHalf'), 0.5 / src.w, 0.5 / src.h);
-    gl.uniform1f(loc(pd, 'uKaris'), i === 0 ? 1 : 0);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  // Lumière qui déborde
+  use(P.down);
+  down.forEach((d, i) => {
+    const src = i ? down[i - 1] : scene;
+    target(d);
+    tex(0, 'uSrc', src.tex);
+    u2('uHalf', 1 / src.w, 1 / src.h);
+    u1('uKaris', i ? 0 : 1);
+    drawQuad();
+  });
+  use(P.up);
+  for (let i = up.length - 1; i >= 0; i--) {
+    const src = i === up.length - 1 ? down[i + 1] : up[i + 1];
+    target(up[i]);
+    tex(0, 'uSrc', src.tex);
+    tex(1, 'uAdd', down[i].tex);
+    u2('uTexel', 1 / src.w, 1 / src.h);
+    u1('uSpread', 0.62);
+    drawQuad();
   }
-  const pu = P.up;
-  for (let i = n - 2; i >= 0; i--) {
-    const src = i === n - 2 ? bDown[n - 1] : bUp[i + 1];
-    const dst = bUp[i];
-    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-    gl.viewport(0, 0, dst.w, dst.h);
-    gl.useProgram(pu.prog);
-    gl.bindVertexArray(quadVAO);
-    bindTex2D(0, src.tex, pu, 'uSrc');
-    bindTex2D(1, bDown[i].tex, pu, 'uAdd');
-    gl.uniform2f(loc(pu, 'uTexel'), 1 / src.w, 1 / src.h);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  if (cfg.rays) {
+    use(P.rays);
+    setView();
+    [[down[1], 0.08, 1], [rays[0], 0.7, 0]].forEach(([src, len, first], i) => {
+      target(rays[i]);
+      tex(0, 'uSrc', src.tex);
+      u1('uLen', len);
+      u1('uFirst', first);
+      drawQuad();
+    });
   }
-}
 
-function renderFinal(t) {
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.viewport(0, 0, W, H);
-  gl.disable(gl.BLEND);
-  const p = P.final;
-  gl.useProgram(p.prog);
-  gl.bindVertexArray(quadVAO);
-  bindTex2D(0, hdr.tex, p, 'uHdr');
-  bindTex2D(1, bUp[0].tex, p, 'uBloom');
-  gl.uniform1f(loc(p, 'uScale'), outScale);
-  gl.uniform1f(loc(p, 'uBloomK'), tierCfg.bloomK);
-  gl.uniform1f(loc(p, 'uExposure'), 1.0);
-  gl.uniform1i(loc(p, 'uCA'), tierCfg.ca);
-  gl.uniform1f(loc(p, 'uTime'), t);
-  gl.drawArrays(gl.TRIANGLES, 0, 3);
-}
-
-function frame(t) {
-  if (!gl || gl.isContextLost() || !galTex || !neb) return;
-  lastT = t;
-  const rot = galaxyRotation(0.6 + ROT_SPEED * t);
-  renderGalaxy(rot);
-  renderScene(t, rot);
-  renderBloom();
-  renderFinal(t);
+  target(null);
+  use(P.final);
+  setView();
+  tex(0, 'uScene', scene.tex);
+  tex(1, 'uBloom', up[0].tex);
+  tex(2, 'uRays', rays[1].tex);
+  u3('uMix', 1.25, 0.16, cfg.rays ? 0.12 : 0);
+  u1('uShade', view.aspect > 1.1 ? 0 : 0.68);
+  u1('uTime', t);
+  drawQuad();
 }
 
 /* --------------------------------------------------------------------------
-   Taille, boucle, interactions
+   Taille, boucle, cycle de vie
    -------------------------------------------------------------------------- */
+// Taille de rendu : la netteté de l'écran, dans la limite d'un nombre de pixels par niveau.
+// Un écran 4K ne coûte donc pas quatre fois plus cher, et un téléphone reste net.
+function renderSize(tier) {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const ratio = Math.min(window.devicePixelRatio || 1, tier.ratio, Math.sqrt(tier.px / (w * h)));
+  return { ratio, w: Math.max(2, Math.floor(w * ratio)), h: Math.max(2, Math.floor(h * ratio)) };
+}
+
 function resize() {
-  if (!canvas) return;
   const q = getQuality();
-  const cssW = window.innerWidth;
-  const cssH = window.innerHeight;
-  pr = q.pixelRatio;
-  W = Math.max(2, Math.floor(cssW * pr));
-  H = Math.max(2, Math.floor(cssH * pr));
-  canvas.width = W;
-  canvas.height = H;
-  canvas.style.width = `${cssW}px`;
-  canvas.style.height = `${cssH}px`;
-  aspect = cssW / cssH;
-  frameMs = q.frameMs;
+  cfg = TIERS[q.tier] || TIERS.medium;
   still = q.still;
-  tierCfg = TIERS[q.tier] || TIERS.medium;
-  galC = galaxyCenter(aspect);
-  if (!gl || gl.isContextLost()) return;
-  freeTargets();
-  createTargets();
-  if (Math.abs(aspect - skyAspect) > 0.01) uploadSky(aspect);
-  frame(lastT);
+  frameMs = q.frameMs;
+  ({ ratio: pr, w: W, h: H } = renderSize(cfg));
+  view = readView();
+  buildScreenTargets();
+  buildStars();
+  queueBakes();
 }
 
-function canRun() {
-  return !lost && !paused && !hidden && !isSuspended();
-}
-
-function step() {
-  mouse.x += (mouseT.x - mouse.x) * 0.04;
-  mouse.y += (mouseT.y - mouse.y) * 0.04;
-  cam.x = mouse.x * 0.1;
-  cam.y = mouse.y * 0.07 - scrollN * 0.08;
-}
-
-function loop(time) {
-  rafId = 0;
-  if (!canRun()) return;
-  if (time - lastFrame < frameMs) {
-    rafId = requestAnimationFrame(loop);
-    return;
-  }
-  lastFrame = time;
-  step();
-  frame(time / 1000);
-  reportFrame(time);
-  // Mouvement réduit ou palier minimal : une image fixe suffit
-  if (!still) rafId = requestAnimationFrame(loop);
-}
+const canRun = () => state !== 'off' && !lost && !paused && !hidden && !isSuspended();
 
 function kick() {
   if (!rafId && canRun()) rafId = requestAnimationFrame(loop);
 }
 
+function loop(now) {
+  rafId = 0;
+  if (!canRun()) return;
+  try {
+    tick(now);
+  } catch (err) {
+    fail(err);
+  }
+}
+
+function tick(now) {
+  if (state === 'compile') {
+    if (lastNow) beat = Math.min(beat, now - lastNow);
+    lastNow = now;
+    if (programsReady()) {
+      resize();
+      state = 'bake';
+    }
+    kick();
+    return;
+  }
+  if (state === 'bake') {
+    if (now > lastNow) beat = Math.min(beat, now - lastNow);
+    lastNow = now;
+    if (runQueue(now)) {
+      state = 'run';
+      canvas.width = W;
+      canvas.height = H;
+      if (introAt === null) introAt = clock;
+      root.dataset.lit = ''; // la photo et le titre s'éclairent en même temps (style.css)
+      draw();
+      if (still) return;
+    }
+    kick();
+    return;
+  }
+  // La galaxie tourne très lentement : 30 images par seconde suffisent quand rien d'autre ne bouge
+  const lively = cfg.evolve && (nebJobs || clock - introAt < 3.5 || now - mouse.at < 1200);
+  const aim = lively ? frameMs : cfg.idle;
+  if (now - lastFrame < aim) {
+    kick();
+    return;
+  }
+  lastFrame = now;
+  reportFrame(now, aim, Boolean(nebJobs) || (galaxies.length > 1 && !stateB));
+  const dt = Math.min(0.1, Math.max(0, (now - lastNow) / 1000));
+  lastNow = now;
+  clock += dt;
+  const ease = 1 - Math.exp(-dt * 3.2);
+  mouse.x += (mouse.tx - mouse.x) * ease;
+  mouse.y += (mouse.ty - mouse.y) * ease;
+  hover.k += (hover.on - hover.k) * (1 - Math.exp(-dt * 6));
+  stepNebula(dt);
+  stepSpin(dt);
+  draw();
+  if (!still) kick();
+}
+
+function fail(err) {
+  console.warn('[fond] rendu WebGL impossible, repli 2D :', err.message);
+  state = 'off';
+  cancelAnimationFrame(rafId);
+  rafId = 0;
+  delete root.dataset.scene;
+  delete root.dataset.lit;
+  // Cette toile a reçu un contexte WebGL : on la remplace pour que le 2D puisse la prendre
+  canvas.replaceWith(canvas.cloneNode(false));
+  gl = null;
+  if (failed) failed();
+}
+
+function start() {
+  noise = deep = bulge = nebula = nebJobs = pending = scene = stars = stateA = stateB = work = null;
+  galaxies = [];
+  fences = [];
+  down = [];
+  up = [];
+  rays = [];
+  parallel = gl.getExtension('KHR_parallel_shader_compile');
+  if (gl.getExtension('EXT_color_buffer_float')) HDR = gl.R11F_G11F_B10F;
+  else if (gl.getExtension('EXT_color_buffer_half_float')) HDR = gl.RGBA16F;
+  else throw new Error('textures flottantes indisponibles');
+  maxPoint = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1];
+  buildQuad();
+  compileAll();
+  state = 'compile';
+  root.dataset.scene = 'galaxy';
+}
+
 /**
- * Lance le fond WebGL 2 sur #galaxy-canvas.
- * Renvoie false si WebGL 2 ou les shaders ne sont pas disponibles (le fond 2D prend le relais).
+ * Lance la galaxie sur #galaxy-canvas. Renvoie false si la machine ne peut pas l'afficher ;
+ * si l'échec survient plus tard (compilation, mémoire), onFail est appelé.
  */
-export function startShaderGalaxy() {
+export function startShaderGalaxy(onFail) {
   canvas = document.getElementById('galaxy-canvas');
   if (!canvas) return false;
+  failed = onFail;
 
-  // Sonde sur une toile séparée : WebGL 2 présent et pas de rendu logiciel (plus lent en shaders que le 2D)
+  // Sonde sur une toile séparée : WebGL 2, textures flottantes, et pas de rendu logiciel
   const probe = document.createElement('canvas').getContext('webgl2');
   if (!probe) return false;
   try {
     const info = probe.getExtension('WEBGL_debug_renderer_info');
-    const renderer = info ? String(probe.getParameter(info.UNMASKED_RENDERER_WEBGL)) : '';
-    if (/swiftshader|llvmpipe|softpipe|basic render|software/i.test(renderer)) return false;
+    const name = info ? String(probe.getParameter(info.UNMASKED_RENDERER_WEBGL)) : '';
+    if (/swiftshader|llvmpipe|softpipe|basic render|software/i.test(name)) return false;
+    if (!probe.getExtension('EXT_color_buffer_float') && !probe.getExtension('EXT_color_buffer_half_float')) return false;
   } finally {
     probe.getExtension('WEBGL_lose_context')?.loseContext();
   }
 
-  try {
-    buildGL();
-    resize();
-    if (!outputLooksValid()) throw new Error('image vide');
-  } catch (err) {
-    console.warn('[fond] rendu WebGL impossible, repli 2D :', err.message);
-    // La toile a peut-être reçu un contexte WebGL : on la remplace pour que le 2D puisse la prendre
-    canvas.replaceWith(canvas.cloneNode(false));
-    gl = null;
-    return false;
-  }
+  gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false });
+  if (!gl) return false;
+  start();
 
   hidden = document.hidden;
   window.addEventListener('mousemove', (e) => {
-    mouseT.x = (e.clientX / window.innerWidth) * 2 - 1;
-    mouseT.y = 1 - (e.clientY / window.innerHeight) * 2;
+    mouse.tx = 1 - (e.clientX / window.innerWidth) * 2;
+    mouse.ty = (e.clientY / window.innerHeight) * 2 - 1;
+    mouse.at = performance.now();
+  }, { passive: true });
+  document.querySelectorAll('.star-nav-node').forEach((el) => {
+    const light = (on) => () => {
+      const n = view && view.nav.find((v) => v.el === el);
+      if (on && n) [hover.x, hover.y] = navAt(n);
+      hover.on = on;
+      mouse.at = performance.now();
+    };
+    el.addEventListener('pointerenter', light(1));
+    el.addEventListener('pointerleave', light(0));
+    el.addEventListener('focus', light(1));
+    el.addEventListener('blur', light(0));
   });
-  window.addEventListener(
-    'scroll',
-    () => {
-      scrollN = Math.min(1.5, window.scrollY / Math.max(1, window.innerHeight));
-    },
-    { passive: true }
-  );
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(resize, 120);
+    resizeTimer = setTimeout(relayout, 160);
   });
+  document.fonts?.ready.then(relayout); // les polices arrivées, la photo a pu bouger
   document.addEventListener('visibilitychange', () => {
     hidden = document.hidden;
+    lastNow = performance.now();
     kick();
   });
-
-  // Perte du contexte graphique : on se met en veille puis on reconstruit
   canvas.addEventListener('webglcontextlost', (e) => {
     e.preventDefault();
     lost = true;
@@ -1036,33 +846,49 @@ export function startShaderGalaxy() {
     rafId = 0;
   });
   canvas.addEventListener('webglcontextrestored', () => {
+    if (!gl) return; // le fond 2D a déjà pris la main
+    lost = false;
     try {
-      buildGL();
-      lost = false;
-      resize();
+      start();
       kick();
     } catch (err) {
-      console.warn('[fond] reprise WebGL impossible :', err.message);
+      fail(err);
     }
   });
-
   onPerfChange((reason) => {
-    if (reason === 'tier') resize();
+    if (state === 'off') return;
+    if (reason === 'tier') relayout();
+    lastNow = performance.now();
     kick();
   });
-
-  controller = {
-    setPaused(value) {
-      paused = value;
-      if (!value) kick();
-    }
-  };
-
   kick();
   return true;
 }
 
-/** Met le fond WebGL en pause (secteur ouvert) ou le relance. */
+// Recalcule la scène, mais seulement si la taille, le niveau de qualité ou la photo ont changé.
+// En pause (secteur ouvert), rien ne presse : setShaderPaused s'en charge au retour.
+function relayout() {
+  if (!gl || lost || paused || state === 'off' || state === 'compile') return;
+  const q = getQuality();
+  const next = TIERS[q.tier] || TIERS.medium;
+  const size = renderSize(next);
+  const core = readView().core;
+  const moved = core.some((v, i) => Math.abs(v - view.core[i]) * window.innerHeight > 1.5);
+  if (next === cfg && q.still === still && size.w === W && size.h === H && !moved) return;
+  try {
+    resize();
+    state = 'bake';
+    kick();
+  } catch (err) {
+    fail(err);
+  }
+}
+
+/** Met la galaxie en pause (secteur ouvert) ou la relance. */
 export function setShaderPaused(value) {
-  if (controller) controller.setPaused(value);
+  paused = value;
+  lastNow = performance.now();
+  if (value) return;
+  relayout(); // la fenêtre a pu changer de taille pendant la pause
+  kick();
 }

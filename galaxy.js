@@ -80,9 +80,13 @@ export function resumeGalaxy() {
 }
 
 export function initGalaxyWallpaper() {
-  // Rendu WebGL (shaders) si le navigateur le permet, sinon le fond 2D ci-dessous
+  // Scène WebGL (shaders) si le navigateur le permet, sinon la galaxie 2D ci-dessous
   try {
-    shaderActive = startShaderGalaxy();
+    shaderActive = startShaderGalaxy(() => {
+      // Échec tardif (compilation, mémoire) : la galaxie 2D prend le relais
+      shaderActive = false;
+      startCanvasGalaxy();
+    });
   } catch (err) {
     console.warn('[fond] rendu WebGL impossible, repli 2D :', err.message);
     // La toile a pu recevoir un contexte WebGL : on la remplace pour que le 2D puisse la prendre
@@ -90,8 +94,10 @@ export function initGalaxyWallpaper() {
     if (used) used.replaceWith(used.cloneNode(false));
     shaderActive = false;
   }
-  if (shaderActive) return;
+  if (!shaderActive) startCanvasGalaxy();
+}
 
+function startCanvasGalaxy() {
   const canvas = document.getElementById('galaxy-canvas');
   if (!canvas) return;
 

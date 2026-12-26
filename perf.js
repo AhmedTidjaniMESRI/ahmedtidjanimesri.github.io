@@ -93,17 +93,19 @@ function resetSampling() {
 }
 
 /**
- * Appelé par chaque renderer après avoir dessiné une image
+ * Appelé par chaque renderer après avoir dessiné une image.
+ * aim  : intervalle que le renderer s'est lui-même fixé, s'il ralentit volontairement
+ * busy : image alourdie par un calcul ponctuel, à ne pas prendre pour une lenteur de la machine
  */
-export function reportFrame(time) {
-  if (tier === 'minimal' || time < warmupUntil) {
+export function reportFrame(time, aim = TIERS[tier].frameMs, busy = false) {
+  if (tier === 'minimal' || time < warmupUntil || busy) {
     lastFrameTime = time;
     return;
   }
   if (lastFrameTime) {
     const delta = time - lastFrameTime;
     // Un trou énorme = onglet masqué ou pause, pas une lenteur
-    if (delta < 500) samples.push(delta);
+    if (delta < 500) samples.push((delta * TIERS[tier].frameMs) / aim);
   }
   lastFrameTime = time;
   if (!windowStart) windowStart = time;

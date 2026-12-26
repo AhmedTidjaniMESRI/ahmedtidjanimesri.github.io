@@ -3481,3 +3481,143 @@ html:is([data-perf="low"], [data-perf="minimal"]) .orbit-track {
 
 /* Photo de profil : visage bien centré dans le cercle */
 .avatar-img { object-position: 50% 28%; }
+
+/* ==========================================================================
+   SCÈNE ÉCLAIRÉE (voir galaxy-gl.js)
+   <html data-scene="galaxy"> : la galaxie WebGL est là et la photo en est le cœur.
+   La photo et le titre reçoivent alors la même lumière dorée que le décor.
+   data-lit est posé quand la galaxie s'allume : tout s'éclaire en même temps.
+   Sans WebGL, rien ici ne s'applique et l'habillage d'origine reste en place.
+   ========================================================================== */
+html[data-scene="galaxy"] .avatar-halo-wrapper::before,
+html[data-scene="galaxy"] .avatar-ring-outer,
+html[data-scene="galaxy"] .avatar-ring-inner {
+  opacity: 0;
+  animation: none;
+  transition: opacity .8s ease;
+}
+
+/* Anneau de lumière au bord de la photo, dans le prolongement de celui de la scène */
+html[data-scene="galaxy"] .avatar-card {
+  border: 0;
+  box-shadow: 0 0 0 1.5px rgba(255, 238, 210, .25);
+  transition: box-shadow 1.8s ease .3s;
+}
+html[data-scene="galaxy"][data-lit] .avatar-card {
+  box-shadow:
+    0 0 0 1.5px rgba(255, 238, 210, .92),
+    0 0 10px 2px rgba(255, 214, 150, .75),
+    0 0 34px 8px rgba(255, 176, 90, .38);
+}
+
+/* Lumière sur la photo : le contour prend l'éclat du cœur, le fond s'assombrit autour du visage */
+html[data-scene="galaxy"] .avatar-card::after {
+  background:
+    radial-gradient(circle closest-side, rgba(255, 204, 138, 0) 82%, rgba(255, 200, 130, .34) 94%, rgba(255, 232, 196, .95) 100%),
+    radial-gradient(circle closest-side at 48% 42%, rgba(18, 9, 4, 0) 46%, rgba(18, 9, 4, .52) 104%),
+    linear-gradient(200deg, rgba(255, 190, 110, .16), rgba(255, 190, 110, 0) 46%, rgba(60, 90, 160, .16));
+  opacity: .25;
+  transition: opacity 2.2s ease .3s;
+}
+html[data-scene="galaxy"][data-lit] .avatar-card::after { opacity: 1; }
+
+/* Titre : blanc, puis la lumière du cœur arrive par la droite */
+html[data-scene="galaxy"] .hero-title .title-name {
+  background-image: linear-gradient(100deg, #f4f7ff 0%, #ffffff 58%, #ffe9c6 80%, #ffc276 100%);
+  background-size: 190% 100%;
+  background-position: 0 0;
+  transition: background-position 2.6s cubic-bezier(.3, 0, .2, 1) .5s;
+}
+html[data-scene="galaxy"][data-lit] .hero-title .title-name { background-position: 100% 0; }
+
+/* Légendes des étoiles : lisibles même devant un bras lumineux */
+html[data-scene="galaxy"] .hero-stars-nav .star-nav-title {
+  text-shadow: 0 0 3px #02040a, 0 1px 4px #02040a, 0 0 12px rgba(2, 4, 10, .95), 0 0 22px rgba(2, 4, 10, .8);
+}
+html[data-scene="galaxy"] .hero-stars-nav .star-nav-sub {
+  color: #e2e8f0;
+  text-shadow: 0 0 3px #02040a, 0 1px 3px #02040a, 0 0 10px #02040a;
+}
+/* Au survol, le gaz s'illumine dans la couleur de l'étoile : le nom reste blanc pour s'en détacher */
+html[data-scene="galaxy"] .hero-stars-nav .star-nav-node:is(:hover, :focus-visible) .star-nav-title { color: #ffffff; }
+
+/* ==========================================================================
+   ACCUEIL SUR TÉLÉPHONE ET TABLETTE
+   La page ne défile pas : tout doit tenir dans l'écran. La photo passe en haut
+   (c'est le cœur de la galaxie), le texte dessous, les quatre étoiles en bas.
+   ========================================================================== */
+@media (max-width: 992px) {
+  .hero-section {
+    flex-direction: column;
+    justify-content: flex-start;
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    padding: clamp(1.5rem, 5.5vh, 5rem) 0 max(.7rem, env(safe-area-inset-bottom));
+    overflow: hidden auto;
+    scrollbar-width: none;
+  }
+  .hero-section > .container { padding: 0 1.1rem; }
+  .hero-grid { gap: clamp(1.1rem, 3.4vh, 2.6rem); }
+  .hero-visual { order: -1; }
+  .avatar-halo-wrapper { width: clamp(104px, 17vh, 230px); height: clamp(104px, 17vh, 230px); }
+
+  .hero-content { max-width: 640px; margin: 0 auto; }
+  .hero-title { font-size: clamp(1.7rem, min(9vw, 5.2vh), 3.6rem); margin-bottom: 0; }
+  .hero-title .title-sub { font-size: .56em; margin-top: .2rem; }
+  .hero-content .hero-pitch {
+    max-width: none;
+    margin: clamp(.6rem, 1.7vh, 1.4rem) auto 0;
+    font-size: clamp(.8rem, min(3.95vw, 1.95vh), 1.12rem);
+    line-height: 1.5;
+  }
+  .hero-skills { gap: .35rem; margin-top: clamp(.6rem, 1.6vh, 1.2rem); justify-content: center; }
+  .hero-skills span { padding: .16rem .6rem; font-size: clamp(.68rem, min(3.2vw, 1.6vh), .88rem); }
+  .hero-goal { margin-top: clamp(.5rem, 1.5vh, 1.1rem); font-size: clamp(.78rem, min(3.7vw, 1.85vh), 1.05rem); line-height: 1.45; }
+
+  .hero-stars-nav {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+    width: 100%;
+    max-width: 680px;
+    margin: auto auto 0;
+    padding: .4rem .3rem 0;
+  }
+  .hero-stars-nav .star-nav-core { width: 60px; height: 60px; }
+  .hero-stars-nav .star-flare-h { width: 60px; }
+  .hero-stars-nav .star-flare-v { height: 60px; }
+  .hero-stars-nav .star-center-dot { width: 7px; height: 7px; }
+  .hero-stars-nav .star-nav-caption { margin-top: -.35rem; white-space: normal; }
+  .hero-stars-nav .star-nav-title { justify-content: center; font-size: clamp(.5rem, 2.25vw, .8rem); letter-spacing: .03em; }
+  .hero-stars-nav .star-nav-sub { display: none; }
+}
+
+/* Téléphone couché : texte à gauche, photo à droite */
+@media (max-width: 992px) and (orientation: landscape) and (max-height: 560px) {
+  .hero-section { padding-top: 1rem; }
+  .hero-grid { grid-template-columns: 1.9fr 1fr; gap: 1rem; text-align: left; }
+  .hero-visual { order: 0; }
+  .avatar-halo-wrapper { width: 34vh; height: 34vh; }
+  .hero-title { font-size: clamp(1.4rem, 8vh, 2.2rem); }
+  .hero-content .hero-pitch { font-size: clamp(.7rem, 3.4vh, .95rem); line-height: 1.4; margin-top: .4rem; }
+  .hero-skills { justify-content: flex-start; margin-top: .45rem; }
+  .hero-skills span { font-size: clamp(.62rem, 2.9vh, .8rem); padding: .08rem .5rem; }
+  .hero-goal { font-size: clamp(.68rem, 3.2vh, .9rem); margin-top: .4rem; }
+  .hero-stars-nav .star-nav-core { width: 44px; height: 44px; }
+  .hero-stars-nav .star-flare-h { width: 48px; }
+  .hero-stars-nav .star-flare-v { height: 48px; }
+}
+
+/* Très petits téléphones : tout est resserré pour garder les quatre étoiles à l'écran */
+@media (max-width: 992px) and (orientation: portrait) and (max-height: 620px) {
+  .hero-section { padding-top: 1rem; }
+  .hero-grid { gap: .8rem; }
+  .avatar-halo-wrapper { width: 84px; height: 84px; }
+  .hero-content .hero-pitch { font-size: .74rem; line-height: 1.42; margin-top: .45rem; }
+  .hero-skills { gap: .25rem; margin-top: .5rem; }
+  .hero-skills span { padding: .08rem .45rem; font-size: .64rem; }
+  .hero-goal { margin-top: .45rem; font-size: .72rem; line-height: 1.38; }
+  .hero-stars-nav { padding-top: 0; }
+  .hero-stars-nav .star-nav-core { width: 50px; height: 50px; }
+}
