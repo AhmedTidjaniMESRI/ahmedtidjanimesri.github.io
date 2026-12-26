@@ -929,7 +929,7 @@ section {
    ========================================================================== */
 .sector-nav-bar {
   position: fixed;
-  top: 28%;
+  top: max(28%, 190px); /* fenêtre basse : le bouton retour reste entier */
   right: 0.85rem;
   transform: translateY(-50%) translateX(120px);
   z-index: 100;
@@ -1068,18 +1068,19 @@ section {
   text-shadow: 0 0 8px var(--node-color, #00e5ff);
 }
 
-.radar-node[data-target="parcours"] .radar-text {
-  font-size: 0.58rem;
-  letter-spacing: -0.015em;
-  font-weight: 800;
-}
+/* En colonne, les deux noms les plus longs sont resserrés pour tenir dans leur rond */
+@media (min-width: 1240px) {
+  .radar-node[data-target="parcours"] .radar-text {
+    font-size: 0.58rem;
+    letter-spacing: -0.015em;
+  }
 
-.radar-text-comm {
-  font-size: 0.48rem !important;
-  letter-spacing: 0.01em !important;
-  line-height: 1.12 !important;
-  font-weight: 800 !important;
-  white-space: normal !important;
+  .radar-text-comm {
+    font-size: 0.48rem;
+    letter-spacing: 0.01em;
+    line-height: 1.12;
+    white-space: normal;
+  }
 }
 
 .radar-tooltip {
@@ -3002,33 +3003,6 @@ section {
     transform: scale(0.85);
     transform-origin: bottom right;
   }
-
-  .sector-nav-bar {
-    right: 0.65rem;
-  }
-  
-  .sector-nav-inner {
-    padding: 0.55rem 0.45rem;
-    gap: 0.5rem;
-  }
-
-  .btn-sector-back {
-    width: 36px;
-    height: 36px;
-  }
-
-  .radar-node {
-    width: 48px;
-    height: 48px;
-  }
-
-  .radar-text {
-    font-size: 0.54rem;
-  }
-
-  .radar-text-comm {
-    font-size: 0.38rem;
-  }
 }
 
 /* ==========================================================================
@@ -3620,4 +3594,118 @@ html[data-scene="galaxy"] .hero-stars-nav .star-nav-node:is(:hover, :focus-visib
   .hero-goal { margin-top: .45rem; font-size: .72rem; line-height: 1.38; }
   .hero-stars-nav { padding-top: 0; }
   .hero-stars-nav .star-nav-core { width: 50px; height: 50px; }
+}
+
+/* ==========================================================================
+   NAVIGATION DES SECTEURS : JAMAIS POSÉE SUR LE TEXTE
+   Grand écran : la colonne reste à droite et le contenu lui laisse sa place.
+   Sous 1240px : elle devient une rangée en bas, là où l'accueil du téléphone a ses
+   quatre étoiles, et le texte s'efface avant de passer dessous.
+   ========================================================================== */
+@media (min-width: 1240px) {
+  /* À partir de 1376px, les marges de la page suffisent */
+  .cosmic-sector { padding-right: clamp(0px, 1376px - 100vw, 4.5rem); }
+
+  /* Stack : les systèmes des bords se rapprochent du centre, pour que leurs étiquettes
+     en orbite n'atteignent ni la colonne ni le bord gauche (sans effet dès 1556px) */
+  .skills-solar-grid { --rapprochement: clamp(0px, 778px - 50vw, 6rem); }
+  .solar-system-card:nth-child(2),
+  .solar-system-card:nth-child(4) { left: var(--rapprochement); }
+  .solar-system-card:nth-child(3),
+  .solar-system-card:nth-child(5) { right: var(--rapprochement); }
+  /* La rangée du bas descend un peu, sinon ses étiquettes croiseraient celles du milieu */
+  .skills-solar-grid .solar-system-card:nth-child(n + 4) { margin-top: calc(var(--rapprochement) * .35 - 130px); }
+}
+
+@media (max-width: 1239.98px) {
+  .cosmic-sector {
+    height: 100dvh; /* sans la barre du navigateur, sinon elle cacherait la fin de la page */
+    padding-bottom: 5.5rem;
+    scroll-padding-bottom: 6rem;
+  }
+
+  .sector-nav-bar {
+    inset: auto 0 0;
+    transform: translateY(100%);
+    padding-top: 2rem;
+    background: linear-gradient(transparent, rgba(3, 6, 12, .92) 1.9rem, rgb(3, 6, 12) 2.5rem);
+  }
+  /* Le haut du dégradé laisse passer le doigt ; la rangée le capte sur toute sa largeur,
+     pour ne jamais toucher un lien caché dessous */
+  .sector-nav-bar.active { transform: none; pointer-events: none; }
+  .sector-nav-bar.active .sector-nav-inner { pointer-events: auto; }
+
+  .sector-nav-inner {
+    flex-direction: row;
+    align-items: flex-start;
+    gap: .5rem;
+    padding: 0 max(.6rem, 50% - 15rem) max(.55rem, env(safe-area-inset-bottom));
+    border: 0;
+    border-radius: 0;
+  }
+  .btn-sector-back::after { content: ''; position: absolute; inset: -6px; } /* plus facile à toucher */
+  .sector-dock-divider {
+    flex-shrink: 0;
+    width: 1px;
+    height: 1.6rem;
+    margin: .5rem 0 0;
+    background: linear-gradient(transparent, rgba(255, 255, 255, .25), transparent);
+  }
+  .sector-radar-nav { flex: 1; flex-direction: row; justify-content: space-between; gap: .2rem; }
+
+  /* Même étoile que sur l'accueil, dans son rond, avec le nom dessous en entier */
+  .radar-node,
+  .radar-node:hover,
+  .radar-node.current {
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: .3rem;
+    width: auto;
+    height: auto;
+    min-height: 3.2rem;
+    padding: .1rem 0 0;
+    border: 0;
+    border-radius: 12px;
+    background: none;
+    box-shadow: none;
+    transform: none;
+    overflow: visible;
+  }
+  .radar-node::before {
+    content: '';
+    flex-shrink: 0;
+    width: 2.3rem;
+    height: 2.3rem;
+    border: 1.5px solid rgba(var(--node-rgb), .38);
+    border-radius: 50%;
+    background:
+      radial-gradient(circle, #fff 1.5px, rgba(var(--node-rgb), .8) 2.5px, rgba(var(--node-rgb), .22) 6px, transparent 13px),
+      linear-gradient(90deg, transparent 10%, var(--node-color) 38%, #fff, var(--node-color) 62%, transparent 90%) center / 100% 1.5px no-repeat,
+      linear-gradient(transparent 10%, var(--node-color) 38%, #fff, var(--node-color) 62%, transparent 90%) center / 1.5px 100% no-repeat,
+      rgba(10, 16, 28, .82);
+    transition: border-color .25s ease, box-shadow .25s ease;
+  }
+  .radar-node:is(:hover, :focus-visible)::before { border-color: var(--node-color); }
+  .radar-node.current::before {
+    border-color: var(--node-color);
+    box-shadow: 0 0 16px rgba(var(--node-rgb), .7), inset 0 0 12px rgba(var(--node-rgb), .45);
+  }
+  .radar-node:focus-visible { outline: 2px solid var(--node-color); outline-offset: 3px; }
+
+  .radar-text { display: block; font-size: clamp(.48rem, 2.8vw, .75rem); letter-spacing: .02em; color: #94a3b8; }
+  .radar-text-comm br { display: none; }
+
+  /* L'avis « adresse copiée » s'affiche au-dessus de la rangée */
+  .toast-msg { bottom: 6rem; left: 1rem; right: 1rem; width: fit-content; margin: 0 auto; }
+}
+
+/* Tablette et téléphone couché : le nom passe à côté de l'étoile, la rangée est moins haute */
+@media (min-width: 600px) and (max-width: 1239.98px) {
+  .cosmic-sector { padding-bottom: 4.5rem; }
+  .sector-nav-inner { align-items: center; gap: .9rem; padding-inline: max(.6rem, 50% - 23rem); }
+  .sector-dock-divider { margin: 0; }
+  .radar-node,
+  .radar-node:hover,
+  .radar-node.current { flex-direction: row; gap: .55rem; min-height: 2.75rem; padding: 0 .2rem; }
+  .radar-node::before { width: 2rem; height: 2rem; }
 }
