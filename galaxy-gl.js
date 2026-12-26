@@ -89,7 +89,7 @@ let lost = false;
 let failed = null;
 let resizeTimer = 0;
 const mouse = { x: 0, y: 0, tx: 0, ty: 0, at: 0 };
-const hover = { x: 0, y: 0, k: 0, on: 0 }; // étoile du menu survolée
+const hover = { el: null, x: 0, y: 0, k: 0, on: 0 }; // étoile du menu survolée
 
 /* --------------------------------------------------------------------------
    Outils WebGL
@@ -166,15 +166,22 @@ function target(t) {
 /* --------------------------------------------------------------------------
    Géométrie de la page : la photo donne le centre de la galaxie
    -------------------------------------------------------------------------- */
-// Position dans la page, sans tenir compte des transformations (la plongée agrandit l'accueil)
-function layoutBox(el) {
-  let x = 0;
-  let y = 0;
-  for (let e = el; e; e = e.offsetParent) {
-    x += e.offsetLeft;
-    y += e.offsetTop;
+// Mesure les éléments de l'accueil à leur vraie place. La plongée vers un secteur agrandit
+// l'accueil, et il l'est encore quand la galaxie reprend au retour : on annule cette échelle.
+function heroRuler() {
+  const hero = document.getElementById('accueil');
+  let [k, fx, fy] = [1, 0, 0];
+  if (hero) {
+    const css = getComputedStyle(hero);
+    const r = hero.getBoundingClientRect();
+    const [ox, oy] = css.transformOrigin.split(' ').map(parseFloat);
+    k = new DOMMatrixReadOnly(css.transform).a;
+    [fx, fy] = [r.left + ox * k, r.top + oy * k]; // le point que l'agrandissement laisse en place
   }
-  return { x, y, w: el.offsetWidth, h: el.offsetHeight };
+  return (el) => {
+    const r = el.getBoundingClientRect();
+    return { x: fx + (r.left - fx) / k, y: fy + (r.top - fy) / k, w: r.width / k, h: r.height / k };
+  };
 }
 
 // Rectangle qui contient toute la galaxie vue en perspective, limité aux abords de l'écran :
@@ -201,19 +208,14 @@ function galaxyBox(aspect, core, [cp, sp, ci, si], radius) {
 function readView() {
   const w = window.innerWidth;
   const h = window.innerHeight;
-  const hero = document.getElementById('accueil');
-  const calm = !hero || (!hero.classList.contains('warping-dive') && !hero.style.transform);
+  const place = heroRuler();
   const card = document.querySelector('.avatar-card');
-  // Accueil masqué (secteur ouvert) : on garde la dernière position connue
-  let a = (view && view.photo) || { x: w * 0.68 - 120, y: h * 0.5 - 120, w: 240, h: 240 };
-  if (card && card.offsetWidth) {
-    const r = card.getBoundingClientRect();
-    a = calm ? { x: r.left, y: r.top, w: r.width, h: r.height } : layoutBox(card);
-  }
+  const a = card && card.offsetWidth ? place(card) : { x: w * 0.68 - 120, y: h * 0.5 - 120, w: 240, h: 240 };
+  // Une nouvelle mise en page fait glisser les étoiles du menu : c'est leur place d'arrivée qui compte
+  const menu = document.querySelector('.hero-stars-nav');
+  menu?.getAnimations?.({ subtree: true }).forEach((t) => t.transitionProperty && t.finish());
   const nav = [...document.querySelectorAll('.star-nav-node')].slice(0, 4).map((n) => {
-    const el = n.querySelector('.star-nav-core') || n;
-    const r = el.getBoundingClientRect();
-    const b = calm ? { x: r.left, y: r.top, w: r.width, h: r.height } : layoutBox(el);
+    const b = place(n.querySelector('.star-nav-core') || n);
     const m = /#([0-9a-f]{6})/i.exec(getComputedStyle(n).getPropertyValue('--star-color'));
     const v = m ? parseInt(m[1], 16) : 0xffffff;
     const lin = (k) => Math.pow(((v >> k) & 255) / 255, 2.2);
@@ -221,17 +223,17 @@ function readView() {
   });
   // Zone du texte (en fractions d'écran), où l'on ne met pas de grosse étoile
   const content = document.querySelector('.hero-content');
-  let text = (view && view.text) || [0.08, 0.14, 0.47, 0.86];
-  if (calm && content && content.offsetWidth) {
-    const r = content.getBoundingClientRect();
-    text = [r.left / w - 0.03, 1 - r.bottom / h - 0.04, r.right / w + 0.03, 1 - r.top / h + 0.04];
+  let text = [0.08, 0.14, 0.47, 0.86];
+  if (content && content.offsetWidth) {
+    const t = place(content);
+    text = [t.x / w - 0.03, 1 - (t.y + t.h) / h - 0.04, (t.x + t.w) / w + 0.03, 1 - t.y / h + 0.04];
   }
   const aspect = w / h;
   const orientation = (aspect > 1.1 ? 33 : 56) * DEG;
   const core = [(a.x + a.w / 2) / w, 1 - (a.y + a.h / 2) / h, a.w / 2 / h];
   const tilt = [Math.cos(orientation), Math.sin(orientation), Math.cos(INCLINATION), Math.sin(INCLINATION)];
   const radius = Math.min(0.8, 0.3 + aspect * 0.33);
-  return { aspect, core, tilt, radius, nav, text, photo: a, box: galaxyBox(aspect, core, tilt, radius) };
+  return { aspect, core, tilt, radius, nav, text, box: galaxyBox(aspect, core, tilt, radius) };
 }
 
 function setView() {
@@ -424,6 +426,12 @@ function drawBulge(t) {
 
 // Position d'une étoile du menu dans le repère de la scène
 const navAt = (n) => [(n.x - view.core[0]) * view.aspect, n.y - view.core[1]];
+
+// Le gaz s'illumine autour de l'étoile survolée ou sélectionnée
+function placeHover() {
+  const n = view && view.nav.find((v) => v.el === hover.el);
+  if (n) [hover.x, hover.y] = navAt(n);
+}
 
 function nebulaJobs(t) {
   return tiles(t, 112, 64, 2, () => {
@@ -686,6 +694,7 @@ function resize() {
   frameMs = q.frameMs;
   ({ ratio: pr, w: W, h: H } = renderSize(cfg));
   view = readView();
+  placeHover();
   buildScreenTargets();
   buildStars();
   queueBakes();
@@ -819,8 +828,8 @@ export function startShaderGalaxy(onFail) {
   }, { passive: true });
   document.querySelectorAll('.star-nav-node').forEach((el) => {
     const light = (on) => () => {
-      const n = view && view.nav.find((v) => v.el === el);
-      if (on && n) [hover.x, hover.y] = navAt(n);
+      if (on) hover.el = el;
+      placeHover();
       hover.on = on;
       mouse.at = performance.now();
     };
