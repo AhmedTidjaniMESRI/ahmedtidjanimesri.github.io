@@ -1,7 +1,8 @@
 /**
  * Pure Procedural Animated Galaxy Live Wallpaper
+ * Fond 2D de l'accueil, utilisé quand WebGL 2 n'est pas disponible (voir scenes.js).
  * Features:
- * - 100% Procedural WebGL / Canvas2D rendering (no static photo/image)
+ * - 100% Procedural Canvas2D rendering (no static photo/image)
  * - Barred spiral galactic structure with swirling gas clouds & nebulae
  * - Dynamic golden core pulsar & volumetric energy corona
  * - Dense multi-color orbiting stardust (amber core, cyan arms, magenta starbursts)
@@ -12,7 +13,6 @@
  */
 
 import { getQuality, isSuspended, onPerfChange, reportFrame } from './perf.js';
-import { startShaderGalaxy, setShaderPaused } from './galaxy-gl.js';
 
 /* Sprites pré-rendus : un halo lumineux par couleur, dessiné d'un seul drawImage.
    Beaucoup plus léger que arc() + fill() à chaque image, et le halo reste doux. */
@@ -64,40 +64,19 @@ function getGrainCanvas() {
 let isPaused = false;
 let isRunning = true;
 let triggerRender = null;
-let shaderActive = false; // true quand le fond WebGL (galaxy-gl.js) a pris la main
 
 export function pauseGalaxy() {
   isPaused = true;
-  if (shaderActive) setShaderPaused(true);
 }
 
 export function resumeGalaxy() {
   if (isPaused) {
     isPaused = false;
-    if (shaderActive) setShaderPaused(false);
-    else if (triggerRender) triggerRender();
+    if (triggerRender) triggerRender();
   }
 }
 
 export function initGalaxyWallpaper() {
-  // Scène WebGL (shaders) si le navigateur le permet, sinon la galaxie 2D ci-dessous
-  try {
-    shaderActive = startShaderGalaxy(() => {
-      // Échec tardif (compilation, mémoire) : la galaxie 2D prend le relais
-      shaderActive = false;
-      startCanvasGalaxy();
-    });
-  } catch (err) {
-    console.warn('[fond] rendu WebGL impossible, repli 2D :', err.message);
-    // La toile a pu recevoir un contexte WebGL : on la remplace pour que le 2D puisse la prendre
-    const used = document.getElementById('galaxy-canvas');
-    if (used) used.replaceWith(used.cloneNode(false));
-    shaderActive = false;
-  }
-  if (!shaderActive) startCanvasGalaxy();
-}
-
-function startCanvasGalaxy() {
   const canvas = document.getElementById('galaxy-canvas');
   if (!canvas) return;
 
@@ -514,8 +493,10 @@ function startCanvasGalaxy() {
     ctx.globalAlpha = 1;
 
     // 3. Central Barred Spiral Galaxy Calculations
-    const centerX = width * 0.58 + mouseX * 24;
-    const centerY = height * 0.50 + mouseY * 20;
+    // Écran en hauteur : le cœur se place derrière la photo, pas derrière le texte
+    const tall = width < height;
+    const centerX = width * (tall ? 0.5 : 0.58) + mouseX * 24;
+    const centerY = height * (tall ? 0.14 : 0.50) + mouseY * 20;
 
     const breathe = 1 + Math.sin(time * 0.0006) * 0.018;
     const galaxyRadius = galaxyBaseRadius * breathe;

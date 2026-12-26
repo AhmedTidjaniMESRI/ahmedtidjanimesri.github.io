@@ -1,8 +1,6 @@
 import { PROJECTS_DATA, SKILLS_DATA, SKILLS_SYSTEMS, TIMELINE_DATA } from './projects-data.js?v=10';
 import { initPerformanceGovernor } from './perf.js';
-import { initGalaxyWallpaper, pauseGalaxy, resumeGalaxy } from './galaxy.js';
-import { initSectorScapes, showSectorScape, hideSectorScape } from './sector-scapes.js';
-import { initHyperspaceEngine, executeWarpJump, executeExitWarp, isWarping } from './hyperspace.js';
+import { HOME, initScenes, goTo, isTravelling, prepareScene, warmSound } from './scenes.js';
 
 // State Management
 let currentFilter = 'all';
@@ -12,9 +10,7 @@ let activeProjects = PROJECTS_DATA;
 
 document.addEventListener('DOMContentLoaded', () => {
   initPerformanceGovernor();
-  initGalaxyWallpaper();
-  initSectorScapes();
-  initHyperspaceEngine();
+  initScenes(sectorInAddress() || HOME);
   initTheme();
   initSectorNavigation();
   initScrollProgress();
@@ -75,6 +71,27 @@ const SECTOR_INFO = {
 
 let currentActiveSectorId = null;
 
+/** Secteur demandé dans l'adresse (#projets…), s'il existe */
+function sectorInAddress() {
+  const hash = window.location.hash.replace('#', '');
+  return SECTOR_INFO[hash] ? hash : null;
+}
+
+/**
+ * Dessine d'avance la page d'un secteur, invisible : son arrivée ne retient alors aucune image du
+ * voyage. Sans suite, elle est rangée au bout de quelques secondes. Sans argument : tout ranger.
+ */
+let warmTimer = 0;
+function warmPage(id) {
+  clearTimeout(warmTimer);
+  document.querySelectorAll('.cosmic-sector').forEach(sector => {
+    const warm = sector.id === id && !sector.classList.contains('active');
+    sector.classList.toggle('warming', warm);
+    sector.inert = warm;
+  });
+  if (id) warmTimer = setTimeout(warmPage, 12000);
+}
+
 function initSectorNavigation() {
   // Constellation Star Clicks
   document.querySelectorAll('.star-nav-node').forEach(star => {
@@ -85,6 +102,19 @@ function initSectorNavigation() {
         warpToSector(targetId, star);
       }
     });
+  });
+
+  // Le décor d'un secteur se prépare dès qu'on s'en approche : au clic, il est prêt
+  document.querySelectorAll('.star-nav-node, .radar-node').forEach(node => {
+    const id = node.dataset.target || node.getAttribute('href')?.replace('#', '');
+    if (!SECTOR_INFO[id]) return;
+    ['pointerenter', 'pointerdown', 'focus'].forEach(type => {
+      node.addEventListener(type, () => {
+        prepareScene(id);
+        warmPage(id);
+      }, { passive: true });
+    });
+    node.addEventListener('pointerdown', warmSound, { passive: true });
   });
 
   // Top Sector Header Back Button
@@ -144,69 +174,90 @@ function initSectorNavigation() {
   });
 
   // Browser History Navigation
-  window.addEventListener('popstate', () => {
-    const hash = window.location.hash.replace('#', '');
-    if (hash && SECTOR_INFO[hash]) {
-      warpToSector(hash, null, true);
-    } else {
-      returnToGalaxy(false);
-    }
-  });
+  window.addEventListener('popstate', followAddress);
+}
+
+/** Rejoint le lieu indiqué par l'adresse ; si un voyage est engagé, juste après lui */
+function followAddress() {
+  if (isTravelling()) {
+    setTimeout(followAddress, 100);
+    return;
+  }
+  const id = sectorInAddress();
+  if (id) {
+    warpToSector(id, null, true);
+  } else {
+    returnToGalaxy(false);
+  }
 }
 
 function checkInitialHash() {
-  const hash = window.location.hash.replace('#', '');
-  if (hash && SECTOR_INFO[hash]) {
+  const id = sectorInAddress();
+  if (id) {
     setTimeout(() => {
-      warpToSector(hash, null, true);
+      warpToSector(id, null, true);
     }, 150);
   }
+}
+
+/** Centre de l'étoile d'un secteur sur l'accueil, à sa place au repos (en pixels) */
+function starCenter(id, hero) {
+  const star = document.querySelector(`.star-nav-node[href="#${id}"]`);
+  if (!star) return [window.innerWidth / 2, window.innerHeight / 2];
+  if (hero) {
+    hero.style.transition = 'none';
+    hero.style.transform = 'none';
+  }
+  const rect = (star.querySelector('.star-nav-core') || star).getBoundingClientRect();
+  if (hero) releaseHero(hero);
+  return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+}
+
+/** La page d'accueil suit la caméra : elle grandit et s'efface avec la galaxie */
+function followCamera(hero, x, y) {
+  hero.style.transformOrigin = `${x}px ${y}px`;
+  return (zoom, alpha) => {
+    hero.style.transition = 'none';
+    hero.style.transform = `scale(${Math.min(zoom, 4).toFixed(4)})`;
+    hero.style.opacity = alpha.toFixed(3);
+  };
+}
+
+function releaseHero(hero) {
+  ['transition', 'transform', 'opacity'].forEach(name => hero.style.removeProperty(name));
 }
 
 /**
  * Warp to destination sector with cosmic space flight transition
  */
 export function warpToSector(targetId, triggerElement = null, skipHistory = false) {
-  if (isWarping()) return;
+  if (isTravelling()) return;
   const targetSector = document.getElementById(targetId);
   if (!targetSector) return;
   if (currentActiveSectorId === targetId && targetSector.classList.contains('active')) return;
 
   const info = SECTOR_INFO[targetId] || { name: 'Secteur', color: '#00e5ff' };
 
-  // Calculate origin coordinates for the warp jump
-  let originX = window.innerWidth / 2;
-  let originY = window.innerHeight / 2;
-
-  if (triggerElement) {
+  // Point de départ du voyage : l'étoile du secteur sur l'accueil, ou le bouton cliqué ailleurs
+  const hero = document.getElementById('accueil');
+  const leavingHome = hero && !currentActiveSectorId;
+  let originX;
+  let originY;
+  if (triggerElement && !leavingHome) {
     const rect = triggerElement.getBoundingClientRect();
     originX = rect.left + rect.width / 2;
     originY = rect.top + rect.height / 2;
   } else {
-    const starNode = document.querySelector(`.star-nav-node[href="#${targetId}"]`);
-    if (starNode) {
-      const rect = starNode.getBoundingClientRect();
-      originX = rect.left + rect.width / 2;
-      originY = rect.top + rect.height / 2;
-    }
+    [originX, originY] = starCenter(targetId, leavingHome ? hero : null);
   }
 
-  // 1. Camera Plunge Dive on Hero Section (mouvement fluide et doux)
-  const hero = document.getElementById('accueil');
-  if (hero && !currentActiveSectorId) {
-    hero.style.transformOrigin = `${originX}px ${originY}px`;
-    hero.style.transform = 'scale(1.05) translateZ(0)';
-    hero.style.opacity = '0';
-    hero.classList.add('warping-dive');
-  }
+  // 1. La caméra plonge vers l'étoile, et la page d'accueil avec elle
+  const onZoom = leavingHome ? followCamera(hero, originX, originY) : null;
+  if (leavingHome) hero.classList.add('warping-dive');
 
-  // 2. Launch Canvas Warp Drive Speed Streaks
-  executeWarpJump(originX, originY, info.color, () => {
-    // Pause background galaxy canvas to dedicate 100% GPU to sector view
-    pauseGalaxy();
-    showSectorScape(targetId);
-
-    // On arrival (peak warp reached):
+  // 2. Voyage jusqu'au secteur
+  const onArrival = () => {
+    warmPage();
     document.querySelectorAll('.cosmic-sector.active').forEach(s => s.classList.remove('active'));
 
     targetSector.classList.add('active');
@@ -247,8 +298,15 @@ export function warpToSector(targetId, triggerElement = null, skipHistory = fals
     if (!skipHistory) {
       history.pushState({ sector: targetId }, '', `#${targetId}`);
     }
-  }, () => {
-    // Warp completed
+  };
+
+  goTo(targetId, {
+    x: originX,
+    y: originY,
+    color: info.color,
+    onArrival,
+    onZoom,
+    onComplete: () => { if (leavingHome) releaseHero(hero); }
   });
 }
 
@@ -256,7 +314,8 @@ export function warpToSector(targetId, triggerElement = null, skipHistory = fals
  * Return to Galaxy Map (Carte Stellaire)
  */
 export function returnToGalaxy(updateHistory = true) {
-  if (isWarping() || !currentActiveSectorId) return;
+  if (isTravelling() || !currentActiveSectorId) return;
+  const leftId = currentActiveSectorId;
 
   // Deactivate currently open sector
   document.querySelectorAll('.cosmic-sector.active').forEach(s => s.classList.remove('active'));
@@ -266,24 +325,28 @@ export function returnToGalaxy(updateHistory = true) {
   const navBar = document.getElementById('sector-nav-bar');
   if (navBar) navBar.classList.remove('active');
 
-  // Resume galaxy live wallpaper
-  resumeGalaxy();
-  hideSectorScape();
+  // La caméra recule depuis l'étoile du secteur quitté, et la page d'accueil revient avec elle
+  const hero = document.getElementById('accueil');
+  const [x, y] = starCenter(leftId, hero);
+  const onZoom = hero ? followCamera(hero, x, y) : null;
 
-  // Reverse Deceleration Warp
-  executeExitWarp(() => {
-    const hero = document.getElementById('accueil');
-    if (hero) {
-      hero.style.transform = 'scale(1) translateZ(0)';
-      hero.style.opacity = '1';
+  goTo(HOME, {
+    x,
+    y,
+    color: SECTOR_INFO[leftId]?.color,
+    onZoom,
+    onArrival: () => {
+      const bar = document.getElementById('scroll-progress-bar');
+      if (bar) bar.style.width = '0%';
+
+      if (updateHistory) {
+        history.pushState(null, '', window.location.pathname);
+      }
+    },
+    onComplete: () => {
+      if (!hero) return;
+      releaseHero(hero);
       hero.classList.remove('warping-dive');
-    }
-
-    const bar = document.getElementById('scroll-progress-bar');
-    if (bar) bar.style.width = '0%';
-
-    if (updateHistory) {
-      history.pushState(null, '', window.location.pathname);
     }
   });
 }

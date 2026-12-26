@@ -571,8 +571,11 @@ section {
               opacity 0.4s ease;
 }
 
+/* Départ vers un secteur : l'accueil s'efface (en WebGL, il suit la caméra image par image) */
 .hero-section.warping-dive {
   pointer-events: none;
+  transform: scale(1.05) translateZ(0);
+  opacity: 0;
 }
 
 .hero-grid {
@@ -3375,8 +3378,14 @@ html:is([data-perf="low"], [data-perf="minimal"]) .orbit-track {
 
 /* 4 étoiles autour de la photo (l'étoile Stage a rejoint Projets) */
 @media (min-width: 993px) {
+  /* Fenêtre basse ou étroite : la photo rapetisse un peu, pour que ses anneaux restent loin des légendes */
+  .avatar-halo-wrapper { width: clamp(180px, min(32vh, 20vw), 240px); height: clamp(180px, min(32vh, 20vw), 240px); }
   .hero-stars-nav .star-node-projets  { left: 63%; top: 14%; }
-  .hero-stars-nav .star-node-stack    { left: 89%; top: 40%; }
+  /* Écran étroit : elle s'écarte de la photo, pour que sa légende reste hors du disque de lumière */
+  .hero-stars-nav .star-node-stack {
+    left: max(89%, 100% - 96px - max(0px, 100vw - 1280px) * .9);
+    top: calc(40% + max(0px, 1400px - 100vw) * .36);
+  }
   .hero-stars-nav .star-node-parcours { left: 80%; top: 76%; }
   .hero-stars-nav .star-node-contact  { left: 53%; top: 68%; }
 }
@@ -3457,7 +3466,7 @@ html:is([data-perf="low"], [data-perf="minimal"]) .orbit-track {
 .avatar-img { object-position: 50% 28%; }
 
 /* ==========================================================================
-   SCÈNE ÉCLAIRÉE (voir galaxy-gl.js)
+   SCÈNE ÉCLAIRÉE (voir gl-engine.js et galaxy-gl.js)
    <html data-scene="galaxy"> : la galaxie WebGL est là et la photo en est le cœur.
    La photo et le titre reçoivent alors la même lumière dorée que le décor.
    data-lit est posé quand la galaxie s'allume : tout s'éclaire en même temps.
@@ -3471,29 +3480,44 @@ html[data-scene="galaxy"] .avatar-ring-inner {
   transition: opacity .8s ease;
 }
 
-/* Anneau de lumière au bord de la photo, dans le prolongement de celui de la scène */
+/* Le disque de plasma passe devant le buste : --devant (galaxy-gl.js) rend la photo transparente
+   à cet endroit, --cache la garde entière tant que la scène n'est pas éclairée */
+@property --cache { syntax: '<number>'; inherits: false; initial-value: 0; }
 html[data-scene="galaxy"] .avatar-card {
+  --cache: 1;
   border: 0;
-  box-shadow: 0 0 0 1.5px rgba(255, 238, 210, .25);
-  transition: box-shadow 1.8s ease .3s;
+  box-shadow: none;
+  background: none;
+  -webkit-mask-image: var(--devant, linear-gradient(#000, #000)), linear-gradient(rgba(0, 0, 0, var(--cache)), rgba(0, 0, 0, var(--cache)));
+  mask-image: var(--devant, linear-gradient(#000, #000)), linear-gradient(rgba(0, 0, 0, var(--cache)), rgba(0, 0, 0, var(--cache)));
+  -webkit-mask-size: 100% 100%;
+  mask-size: 100% 100%;
+  transition: --cache 1.6s ease .5s;
 }
-html[data-scene="galaxy"][data-lit] .avatar-card {
-  box-shadow:
-    0 0 0 1.5px rgba(255, 238, 210, .92),
-    0 0 10px 2px rgba(255, 214, 150, .75),
-    0 0 34px 8px rgba(255, 176, 90, .38);
-}
+html[data-scene="galaxy"][data-lit] .avatar-card { --cache: 0; }
 
-/* Lumière sur la photo : le contour prend l'éclat du cœur, le fond s'assombrit autour du visage */
+/* Lumière sur la photo : le disque éclaire le buste par-dessous, le contour prend son éclat,
+   le fond s'assombrit autour du visage */
 html[data-scene="galaxy"] .avatar-card::after {
   background:
-    radial-gradient(circle closest-side, rgba(255, 204, 138, 0) 82%, rgba(255, 200, 130, .34) 94%, rgba(255, 232, 196, .95) 100%),
-    radial-gradient(circle closest-side at 48% 42%, rgba(18, 9, 4, 0) 46%, rgba(18, 9, 4, .52) 104%),
-    linear-gradient(200deg, rgba(255, 190, 110, .16), rgba(255, 190, 110, 0) 46%, rgba(60, 90, 160, .16));
+    radial-gradient(circle closest-side, rgba(255, 204, 138, 0) 84%, rgba(255, 196, 120, .30) 95%, rgba(255, 232, 196, .85) 100%),
+    linear-gradient(var(--lueur, -33deg), rgba(255, 138, 44, .62) 36%, rgba(255, 158, 70, .26) 45%, rgba(255, 176, 96, 0) 60%),
+    radial-gradient(circle closest-side at 48% 42%, rgba(18, 9, 4, 0) 40%, rgba(18, 9, 4, .62) 104%);
   opacity: .25;
   transition: opacity 2.2s ease .3s;
 }
 html[data-scene="galaxy"][data-lit] .avatar-card::after { opacity: 1; }
+
+/* Secteur sur le point d'être visité : dessiné d'avance, sans qu'on le voie ni qu'on puisse le toucher */
+.cosmic-sector.warming { visibility: visible; opacity: .001; transition: none; }
+.cosmic-sector.warming, .cosmic-sector.warming * { pointer-events: none !important; }
+
+/* Secteurs : le moteur retient lui-même la lumière derrière le texte, le voile uni est inutile */
+html[data-scene="galaxy"] .cosmic-sector { background: none; --text-muted: #b4c0d1; }
+html[data-scene="galaxy"] .cosmic-sector .container { text-shadow: 0 1px 2px rgba(2, 4, 10, .85), 0 0 9px rgba(2, 4, 10, .6); }
+html[data-scene="galaxy"] .cosmic-sector .gradient-text { text-shadow: none; } /* texte transparent : l'ombre passerait devant */
+html[data-scene="galaxy"] .cosmic-sector .footer-text { text-shadow: 0 0 3px #02040a, 0 1px 3px #02040a, 0 0 10px #02040a, 0 0 18px rgba(2, 4, 10, .8); }
+.contact-item-label { color: var(--text-muted); }
 
 /* Titre : blanc, puis la lumière du cœur arrive par la droite */
 html[data-scene="galaxy"] .hero-title .title-name {
